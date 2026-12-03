@@ -4,3 +4,7 @@
 
 # Per-run transcripts (provision_tag.ps1 -RunLogDir).
 runs/
+
+# Per-unit folders (provision_tag.ps1 -UnitDir): reports, transcripts, notes
+# and the label reprint command of real units - records, not source.
+units/

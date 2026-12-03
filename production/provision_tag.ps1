@@ -45,11 +45,35 @@
 #   7. Resets once more and verifies the OTP record over SWD, independently of
 #      what the firmware said. A secondary goes straight back to production
 #      sleep after that reset.
-#   8. Switches the Otii off and appends one row to the production test log.
+#   7b. A unit that passed everything gets its label printed on the Brother
+#      PT-P750W (print_label.ps1, see "Labels" below).
+#   8. Switches the Otii off, appends one row to the production test log and
+#      updates the unit's own folder (see "Unit folders" below).
 #
 # Every run is logged, including re-runs of a unit that went through before:
 # the unit keeps its serial and the log gets another row with the run number.
 # A full transcript of each run, UART traffic included, goes to -RunLogDir.
+#
+# Labels
+#   print_label.ps1 fills the P-touch Editor layout frtag3_label.lbx (logo, QR
+#   code, serial in text; the QR code and the text come from one string, so
+#   they always match) and prints it through Brother b-PAC. Only a unit that
+#   passed, with its serial verified in OTP, gets one. A label that does not
+#   print - no b-PAC, printer off, tape out - is a note, not a failure: the
+#   unit itself is good, and its folder holds print_label.cmd to print the
+#   label again. -NoLabel skips printing, -LabelPrinter picks another queue
+#   (e.g. 'Brother PT-P750W USB'), -LabelCopies prints more than one.
+#
+# Unit folders
+#   Every unit the station identified gets a folder under -UnitDir, named by
+#   its serial (31000001), or unserialised_<UID> while the chip holds no
+#   serial yet; that folder is folded into the serial one once it has one.
+#   Each run adds <stamp>_<result>_report.txt (everything this run measured
+#   and decided) and <stamp>_run.log (the full transcript). The station
+#   rewrites info.txt (identity and the unit's whole run history from the
+#   test log), print_label.cmd (double-click to reprint the label; an optional
+#   argument is the number of copies) and label.bmp (what was printed) every
+#   run. notes.txt is the operator's: created once and never overwritten.
 #
 # The serial number is permanent (STM32WL OTP, see
 # fr_app/settings/Identity_Config.h); a wrong one can only be superseded with
@@ -125,6 +149,12 @@ param(
     [string] $Database  = (Join-Path $PSScriptRoot 'provisioned_units.csv'),
     [string] $TestLog   = (Join-Path $PSScriptRoot 'production_tests.csv'),
     [string] $RunLogDir = (Join-Path $PSScriptRoot 'runs'),
+    [string] $UnitDir   = (Join-Path $PSScriptRoot 'units'),
+
+    [switch] $NoLabel,
+    [string] $LabelPrinter = '',    # printer queue; empty = the one saved in frtag3_label.lbx
+    [ValidateRange(1, 20)]
+    [int]    $LabelCopies = 1,
 
     [string] $TtnImportDir = $PSScriptRoot,
     [string] $KeysFile     = (Join-Path $PSScriptRoot '..\fr_app\Worker\LoRaWan\lorawan_keys.h'),
@@ -187,6 +217,15 @@ $script:R      = [ordered]@{}   # the test-log row, filled as the run goes
 $script:Otii   = $null
 $script:Port   = $null
 $script:Cli    = $null
+# The serial the chip is known to hold in OTP (8 hex digits), $null while it
+# holds none. Names the unit folder; only a verified one gets a label.
+$script:ChipSerial = $null
+
+# Test-log columns, in order. Also the field list of a unit's run report.
+$LogColumns = 'Timestamp', 'Result', 'Serial', 'SerialOnTag', 'RadioId', 'Uid', 'DevEui', 'RunNumber', 'RoleWanted', 'Role',
+              'Fw', 'Bl', 'Flashed', 'PT_flash', 'PT_flashdetail', 'PT_acc', 'PT_gps', 'PT_radio', 'PT_nf',
+              'PT_bat', 'PT_sol', 'Otii', 'SupplyV', 'SleepStart_uA', 'SleepStartMax_uA', 'AllOn_mA',
+              'AllOnMax_mA', 'SleepEnd_uA', 'SleepEndMax_uA', 'Label', 'Failures', 'Notes', 'Station', 'Operator', 'RunLog'
 
 if (-not (Test-Path $RunLogDir)) { New-Item -ItemType Directory -Path $RunLogDir | Out-Null }
 $RunStamp = Get-Date
@@ -606,6 +645,172 @@ function Measure-Sleep([string] $label) {
     else { Log ("{0} sleep current {1} uA (limit {2})" -f $label, $ua, $SleepMaxUA) 'Green' }
 }
 
+# ---- Unit folder and label --------------------------------------------------
+
+# The unit's folder: its serial once the chip holds one, else its UID. $null
+# before the chip was identified.
+function Get-UnitFolder {
+    if ($script:ChipSerial) { return (Join-Path $UnitDir $script:ChipSerial) }
+    if ($R.Contains('Uid')) { return (Join-Path $UnitDir ('unserialised_' + $R.Uid)) }
+    return $null
+}
+
+# A column of an Import-Csv row, '' when the file predates that column
+# (StrictMode refuses a missing property).
+function Get-Col($row, [string] $name) {
+    $p = $row.PSObject.Properties[$name]
+    if ($p) { return [string]$p.Value } else { return '' }
+}
+
+# Print the label of a unit that passed. Never fails the run: the unit is good
+# whether or not the tape came out, and print_label.cmd reprints it.
+function Invoke-LabelPrint([string] $sn) {
+    $dir = Get-UnitFolder
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $reprint = Join-Path $dir 'print_label.cmd'
+    if ($NoLabel) {
+        $R.Label = 'skipped'
+        Add-Note "label not printed (-NoLabel) - print it with $reprint"
+        return
+    }
+    $cliArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'print_label.ps1'),
+                 $sn, '-Copies', $LabelCopies.ToString(), '-PreviewFile', (Join-Path $dir 'label.bmp'))
+    if ($LabelPrinter -ne '') { $cliArgs += @('-Printer', $LabelPrinter) }
+    Log "Printing label for $sn ..."
+    $code = 1
+    $out  = ''
+    try {
+        # Continue, not Stop: an error line from the child must come back as
+        # text for the note, not end this run.
+        $ErrorActionPreference = 'Continue'
+        $out  = & (Join-Path $PSHOME 'powershell.exe') @cliArgs 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } catch {
+        $out = $_.Exception.Message
+    }
+    Add-Content -Path $RunLog -Value ("LABEL> print_label.ps1 $sn`r`n" + $out)
+    if ($code -eq 0) {
+        $R.Label = 'printed'
+        Log "Label printed for $sn" 'Green'
+    } else {
+        $R.Label = 'FAILED'
+        $why = @($out -split "`r?`n" | Where-Object { $_ -match '^label: ' } | Select-Object -Last 1)
+        $why = $(if ($why.Count -gt 0) { $why[0] -replace '^label: ', '' } else { ($out.Trim() -replace '\s+', ' ') })
+        Add-Note "label not printed ($why) - reprint with $reprint"
+    }
+}
+
+# The per-unit record: this run's report and transcript, plus info.txt,
+# notes.txt and print_label.cmd. Runs in the finally block, after the test-log
+# row is written, so the history in info.txt includes this run.
+function Write-UnitFolder {
+    if ($R.Result -eq 'DRYRUN') { return }
+    $dir = Get-UnitFolder
+    if (-not $dir) { return }   # aborted before the chip was identified
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $stamp = $RunStamp.ToString('yyyyMMdd_HHmmss')
+
+    # notes.txt is the operator's and is never overwritten.
+    $notes = Join-Path $dir 'notes.txt'
+    if (-not (Test-Path $notes)) {
+        Set-Content -Path $notes -Encoding UTF8 -Value @(
+            ('# Operator notes for frtag3 unit {0}.' -f (Split-Path $dir -Leaf)),
+            '# Free text - rework, repairs, where it went. The production station never',
+            '# overwrites this file.', '')
+    }
+
+    # Runs from before the chip held a serial were filed under its UID. Fold
+    # them into the serial folder so the unit has one record.
+    if ($script:ChipSerial) {
+        $old = Join-Path $UnitDir ('unserialised_' + $R.Uid)
+        if (Test-Path $old) {
+            foreach ($f in @(Get-ChildItem -Path $old -File)) {
+                if ($f.Name -eq 'notes.txt') {
+                    $text = @(Get-Content -Path $f.FullName | Where-Object { $_ -notmatch '^#' -and $_.Trim() -ne '' })
+                    if ($text.Count -gt 0) { Add-Content -Path $notes -Encoding UTF8 -Value (@("# From $(Split-Path $old -Leaf):") + $text) }
+                } elseif ($f.Name -notin @('info.txt', 'print_label.cmd', 'label.bmp')) {
+                    Move-Item -Path $f.FullName -Destination $dir -Force
+                }
+            }
+            Remove-Item -Path $old -Recurse -Force
+            Log "Folded $old into $dir"
+        }
+    }
+
+    # This run's report.
+    $rep = New-Object System.Collections.Generic.List[string]
+    $rep.Add('frtag3 production run report')
+    $rep.Add('')
+    foreach ($c in $LogColumns) {
+        if ($c -in @('Failures', 'Notes', 'RunLog')) { continue }
+        if ($R.Contains($c) -and [string]$R[$c] -ne '') { $rep.Add(('{0,-17} {1}' -f $c, $R[$c])) }
+    }
+    $rep.Add(('{0,-17} sleep <= {1} uA, all-on {2}..{3} mA, battery +-{4} mV' -f 'Limits', $SleepMaxUA, $AllOnMinMA, $AllOnMaxMA, $BatToleranceMV))
+    $rep.Add('')
+    $rep.Add('Failures')
+    if ($script:Fails.Count -eq 0) { $rep.Add('  none') } else { foreach ($m in $script:Fails) { $rep.Add("  - $m") } }
+    $rep.Add('Notes')
+    if ($script:Notes.Count -eq 0) { $rep.Add('  none') } else { foreach ($m in $script:Notes) { $rep.Add("  - $m") } }
+    $rep.Add('')
+    $rep.Add("Transcript: ${stamp}_run.log")
+    Set-Content -Path (Join-Path $dir ('{0}_{1}_report.txt' -f $stamp, $R.Result)) -Encoding UTF8 -Value $rep
+
+    # info.txt: identity and the whole history, rebuilt from the test log.
+    $hist = @(); if (Test-Path $TestLog) { $hist = @(Import-Csv $TestLog | Where-Object { $_.Uid -eq $R.Uid }) }
+    $unit = $null
+    if (Test-Path $Database) { $unit = @(Import-Csv $Database | Where-Object { $_.Uid -eq $R.Uid }) | Select-Object -Last 1 }
+    $inf = New-Object System.Collections.Generic.List[string]
+    $inf.Add(('frtag3 unit {0}' -f $(if ($script:ChipSerial) { $script:ChipSerial } else { '(no serial yet)' })))
+    $inf.Add('Written by provision_tag.ps1 and rebuilt on every run - put your own notes in notes.txt.')
+    $inf.Add('')
+    $id = [ordered]@{
+        'Serial (OTP)' = $(if ($script:ChipSerial) { $script:ChipSerial } else { 'none' })
+        'Radio id'     = $(if ($R.Contains('RadioId')) { $R.RadioId } else { '' })
+        'UID'          = $R.Uid
+        'DevEUI'       = $(if ($R.Contains('DevEui')) { $R.DevEui } elseif ($unit) { Get-Col $unit 'DevEui' } else { '' })
+        'Role'         = $(if ($R.Contains('Role')) { $R.Role } else { $R.RoleWanted })
+        'OTP slot'     = $(if ($unit) { Get-Col $unit 'OtpSlot' } else { '' })
+        'In database'  = $(if ($unit) { 'since ' + (Get-Col $unit 'Timestamp') } else { 'no' })
+        'Latest run'   = ('{0} {1}' -f $R.Result, $R.Timestamp)
+        'Firmware'     = $(if ($R.Contains('Fw')) { 'fw ' + $R.Fw + ' bl ' + $R.Bl } else { '' })
+        'Label'        = $(if ($script:ChipSerial) { 'print_label.cmd reprints it (optional argument: copies)' } else { 'none until the unit has a serial' })
+    }
+    foreach ($k in $id.Keys) { if ([string]$id[$k] -ne '') { $inf.Add(('{0,-14} {1}' -f $k, $id[$k])) } }
+    $inf.Add('')
+    $inf.Add(('Production history ({0} run{1}, from {2})' -f $hist.Count, $(if ($hist.Count -eq 1) { '' } else { 's' }), (Split-Path $TestLog -Leaf)))
+    foreach ($h in $hist) {
+        $inf.Add(('  {0}  {1,-6} run {2,-3} {3,-9} fw {4} bl {5}  {6}/{7}' -f (Get-Col $h 'Timestamp'), (Get-Col $h 'Result'),
+                  (Get-Col $h 'RunNumber'), (Get-Col $h 'Role'), (Get-Col $h 'Fw'), (Get-Col $h 'Bl'), (Get-Col $h 'Station'), (Get-Col $h 'Operator')))
+        foreach ($c in 'Failures', 'Notes') {
+            $v = Get-Col $h $c
+            if ($v -ne '') { $inf.Add(('      {0}: {1}' -f $c.ToLower(), $v)) }
+        }
+    }
+    Set-Content -Path (Join-Path $dir 'info.txt') -Encoding UTF8 -Value $inf
+
+    # print_label.cmd: double-click to reprint. Absolute path to this station's
+    # print_label.ps1, with the repo-relative one as a fallback for a units
+    # folder that was copied along with the repo.
+    if ($script:ChipSerial) {
+        Set-Content -Path (Join-Path $dir 'print_label.cmd') -Encoding ASCII -Value @(
+            '@echo off',
+            "rem Reprints the label of frtag3 unit $($script:ChipSerial). Written by provision_tag.ps1.",
+            'rem Usage: print_label.cmd [copies]   (double-click prints one)',
+            'setlocal',
+            'set "COPIES=%~1"',
+            'if "%COPIES%"=="" set "COPIES=1"',
+            ('set "SCRIPT={0}"' -f (Join-Path $PSScriptRoot 'print_label.ps1')),
+            'if not exist "%SCRIPT%" set "SCRIPT=%~dp0..\..\print_label.ps1"',
+            ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" {0} -Copies %COPIES%{1}' -f $script:ChipSerial,
+                $(if ($LabelPrinter -ne '') { ' -Printer "' + $LabelPrinter + '"' } else { '' })),
+            'echo.',
+            'pause')
+    }
+
+    Log "Unit folder $dir"
+    Copy-Item -Path $RunLog -Destination (Join-Path $dir ($stamp + '_run.log')) -Force
+}
+
 # ---- Run --------------------------------------------------------------------
 
 $exitCode = 1
@@ -661,6 +866,7 @@ try {
     }
 
     $otpCur = $target.Otp.Current
+    if ($otpCur) { $script:ChipSerial = Format-Serial $otpCur.Serial }
     if ($otpCur) { Log ("OTP      serial {0} in slot {1}, {2} slots free" -f (Format-Serial $otpCur.Serial), $otpCur.Slot, $target.Otp.Free) }
     else         { Log ("OTP      no serial, {0} slots free" -f $target.Otp.Free) }
 
@@ -809,7 +1015,7 @@ try {
     Send-Line 'n'
     $nLine = Wait-Line '^serial: ' 5
     if (-not $nLine) { Add-Fail "no reply to 'n'" }
-    elseif ($nLine -match '^serial: ([0-9A-F]{8}) ') { $R.SerialOnTag = $Matches[1] }
+    elseif ($nLine -match '^serial: ([0-9A-F]{8}) ') { $R.SerialOnTag = $Matches[1]; $script:ChipSerial = $Matches[1] }
     else { $R.SerialOnTag = 'none' }
 
     # -- 5b. LoRaWAN DevEUI (secondary) --
@@ -843,6 +1049,7 @@ try {
         Start-Sleep -Seconds 3
         $after = Read-Target
         $cur = $after.Otp.Current
+        $script:ChipSerial = $(if ($cur) { Format-Serial $cur.Serial } else { $null })
         if (-not $cur)                    { Add-Fail 'OTP holds no valid identity record' }
         elseif ([long]$cur.Serial -ne $sn) { Add-Fail ("OTP holds serial {0}, expected {1}" -f (Format-Serial $cur.Serial), $snText) }
         elseif ($cur.RadioId -ne $radioId) { Add-Fail ("OTP record names radio id {0:X8}, expected {1}" -f $cur.RadioId, $idText) }
@@ -862,6 +1069,10 @@ try {
     # Only a unit that passed everything goes to TTN: a failed one must not
     # be able to join the network as if it were in the fleet.
     if ($script:Fails.Count -eq 0 -and $R.Contains('DevEui')) { Add-TtnImportRow $R.DevEui $snText }
+
+    # -- 7b. Label: only for a unit that passed, with the serial it carries
+    # verified in OTP, so a label can never name a serial the chip lacks.
+    if ($script:Fails.Count -eq 0 -and $script:ChipSerial -eq $snText) { Invoke-LabelPrint $snText }
 
     if ($script:Fails.Count -eq 0) { $exitCode = 0 }
 }
@@ -886,12 +1097,8 @@ finally {
         # -Force on append: a log started before a column was added keeps its
         # own header, and the new column is dropped from its rows rather than
         # failing the run at its very end.
-        $cols = 'Timestamp', 'Result', 'Serial', 'SerialOnTag', 'RadioId', 'Uid', 'DevEui', 'RunNumber', 'RoleWanted', 'Role',
-                'Fw', 'Bl', 'Flashed', 'PT_flash', 'PT_flashdetail', 'PT_acc', 'PT_gps', 'PT_radio', 'PT_nf',
-                'PT_bat', 'PT_sol', 'Otii', 'SupplyV', 'SleepStart_uA', 'SleepStartMax_uA', 'AllOn_mA',
-                'AllOnMax_mA', 'SleepEnd_uA', 'SleepEndMax_uA', 'Failures', 'Notes', 'Station', 'Operator', 'RunLog'
         $row = [ordered]@{}
-        foreach ($c in $cols) { $row[$c] = $(if ($R.Contains($c)) { $R[$c] } else { '' }) }
+        foreach ($c in $LogColumns) { $row[$c] = $(if ($R.Contains($c)) { $R[$c] } else { '' }) }
         [pscustomobject]$row | Export-Csv -Path $TestLog -Append -NoTypeInformation -Force
     }
 
@@ -901,5 +1108,9 @@ finally {
     } elseif ($R.Result -eq 'FAIL') {
         Log ("FAIL   {0}" -f $R.Failures) 'Red'
     }
+
+    # Last, so the transcript copied into the unit folder is complete. A
+    # problem here is logged but cannot change a result already recorded.
+    try { Write-UnitFolder } catch { Log ("could not update the unit folder: " + $_.Exception.Message) 'Red' }
 }
 exit $exitCode
