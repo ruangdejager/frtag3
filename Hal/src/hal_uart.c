@@ -132,7 +132,8 @@ void HAL_UART_vInit(void)
                      NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 6, 0));
 
     /* GPS / Farmranger UART (USART1), mutually exclusive by device role:
-     * a SECONDARY runs GNSS at 9600, the MAX-M10S factory default (the
+     * a SECONDARY runs GNSS at BSP_GPS_UART_BAUD, the MIA-M10Q factory
+     * default of 38400 (the
      * firmware never changes the receiver's baud: the cold-start VALSET set
      * in GPS.c carries no CFG-UART1-BAUDRATE key); a PRIMARY has no GNSS
      * fitted and uses this UART as the Farmranger link to the fr9 board, whose

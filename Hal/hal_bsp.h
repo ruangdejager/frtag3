@@ -208,12 +208,22 @@ static inline void BSP_LED_Toggle(Led_TypeDef led)
 
 /* GNSS receiver factory default baud. The firmware never changes it: the
  * cold-start UBX-CFG-VALSET set in GPS.c carries no CFG-UART1-BAUDRATE key,
- * so the receiver and this MCU stay at 9600 for the life of every session. */
-#define BSP_GPS_UART_BAUD           9600
+ * so the receiver and this MCU stay at this baud for the life of every
+ * session.
+ *
+ * 38400, not the 9600 inherited from frtag2: frtag2's MAX-M10S came up at
+ * 9600, but the MIA-M10Q on V3 RevA comes up at 38400. Found on the first
+ * RevA secondary (2026-12-08): at 9600 the boot self-test saw 271 bytes but
+ * only one '$' in 1.6 s, and the GPS RX ring read back over SWD held bytes
+ * (mostly A5, 21, A1) that match NMEA sent at 38400 and sampled at 9600 - and
+ * no other standard baud. At the wrong baud the VALSET frames are not
+ * understood either, so the receiver also ran unconfigured. This value was
+ * measured on the part, not taken from a datasheet. */
+#define BSP_GPS_UART_BAUD           38400
 
 /* On a PRIMARY, USART1 is repurposed as the Farmranger link to the fr9 board.
  * That board's frtag UART runs at a fixed 115200, so the link must match -
- * the GPS default (9600) above only applies to a SECONDARY running GNSS. */
+ * the GPS default (38400) above only applies to a SECONDARY running GNSS. */
 #define BSP_FARMRANGER_UART_BAUD    115200
 
 /* USART1 pin electricals, selected per role by HAL_UART_vEnable(). The role is
