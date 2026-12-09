@@ -60,7 +60,12 @@
 #   frtag3_bootloader: ../frtag3_bootloader/fr_bootloader/src/main.c (FRTAG_BL_VER)
 
 param (
-    [string]$mode = "Debug"
+    [string]$mode = "Debug",
+    # Build the versioned HEX files in $mode only: no publish into the
+    # firmware host repos. For a headless build feeding the production
+    # station (production/provision_tag.ps1), which flashes the combined HEX;
+    # an image that is not a release must not land in the OTA host repos.
+    [switch]$NoPublish
  )
 
 $ErrorActionPreference = "Stop"
@@ -151,6 +156,8 @@ $publish_dirs = @(
     "C:\Code\frtag-firmware-inhouse\frtag3-firmware",
     "C:\Code\frtag-firmware-dev\frtag3-firmware"
 )
+# -NoPublish: no destinations, so every publish loop below does nothing.
+if ($NoPublish) { $publish_dirs = @() }
 foreach ($publish_dir in $publish_dirs) {
     if (-Not (Test-Path $publish_dir)) {
         Write-Host "Publish dir $publish_dir does not exist - creating it (repo not initialised locally?)"
@@ -277,10 +284,14 @@ Write-Host "  frtag3_${Major}_${Minor}_${Patch}.hex"
 if ($has_bootloader) {
     Write-Host "  frtag3_${Major}_${Minor}_${Patch}_bl_${bl_version}.hex"
 }
-Write-Host "Published ($($app_bin_bytes.Length) B, CRC32=$crc_hex, XOR8=$xor8_hex):"
-foreach ($publish_dir in $publish_dirs) {
-    Write-Host "  $publish_dir\frtag3_${Major}_${Minor}_${Patch}.bin"
-    Write-Host "  $publish_dir\version.json (v${version_str})"
+if ($NoPublish) {
+    Write-Host "Not published (-NoPublish): no host repo was written."
+} else {
+    Write-Host "Published ($($app_bin_bytes.Length) B, CRC32=$crc_hex, XOR8=$xor8_hex):"
+    foreach ($publish_dir in $publish_dirs) {
+        Write-Host "  $publish_dir\frtag3_${Major}_${Minor}_${Patch}.bin"
+        Write-Host "  $publish_dir\version.json (v${version_str})"
+    }
+    Write-Host "No host repo is committed or pushed by this script - do that by hand."
 }
-Write-Host "No host repo is committed or pushed by this script - do that by hand."
 Write-Host "OK"

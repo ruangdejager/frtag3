@@ -150,18 +150,18 @@ param(
     [int]    $HwRevision = 1,       # revision digit for newly allocated serials
     [switch] $Fix,
 
-    [string] $Database  = (Join-Path $PSScriptRoot 'provisioned_units.csv'),
-    [string] $TestLog   = (Join-Path $PSScriptRoot 'production_tests.csv'),
-    [string] $RunLogDir = (Join-Path $PSScriptRoot 'runs'),
-    [string] $UnitDir   = (Join-Path $PSScriptRoot 'units'),
+    [string] $Database  = '',     # default provisioned_units.csv beside this script
+    [string] $TestLog   = '',     # default production_tests.csv beside this script
+    [string] $RunLogDir = '',     # default runs\ beside this script
+    [string] $UnitDir   = '',     # default units\ beside this script
 
     [switch] $NoLabel,
     [string] $LabelPrinter = '',    # printer queue; empty = the one saved in frtag3_label.lbx
     [ValidateRange(1, 20)]
     [int]    $LabelCopies = 1,
 
-    [string] $TtnImportDir = $PSScriptRoot,
-    [string] $KeysFile     = (Join-Path $PSScriptRoot '..\fr_app\Worker\LoRaWan\lorawan_keys.h'),
+    [string] $TtnImportDir = '',  # default: this script's folder
+    [string] $KeysFile     = '',  # default ..\fr_app\Worker\LoRaWan\lorawan_keys.h
     [string] $TtnIdPrefix  = 'frtag',   # TTN device id = <prefix>-<serial>, e.g. frtag-31000001
 
     [switch] $NoOtii,
@@ -181,6 +181,19 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+# The station's own folder. Resolved here, not in the parameter defaults:
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in the defaults of a
+# [CmdletBinding()] script started with powershell.exe -File, which is how the
+# double-click launchers (provision_secondary.cmd, provision_primary.cmd) start
+# this one. Same fix as in print_label.ps1.
+$Here = Split-Path -Parent $PSCommandPath
+if ($Database     -eq '') { $Database     = Join-Path $Here 'provisioned_units.csv' }
+if ($TestLog      -eq '') { $TestLog      = Join-Path $Here 'production_tests.csv' }
+if ($RunLogDir    -eq '') { $RunLogDir    = Join-Path $Here 'runs' }
+if ($UnitDir      -eq '') { $UnitDir      = Join-Path $Here 'units' }
+if ($TtnImportDir -eq '') { $TtnImportDir = $Here }
+if ($KeysFile     -eq '') { $KeysFile     = Join-Path $Here '..\fr_app\Worker\LoRaWan\lorawan_keys.h' }
 
 # ---- Constants shared with the firmware ----------------------------------
 # Change these only together with the firmware files named beside them.
@@ -386,8 +399,12 @@ function Get-OtpIdentity($words, [uint32[]] $uid) {
 # keeps it awake shortly after.
 function Read-Target {
     $dump = $null
+    # HOTPLUG first: it leaves a running tag alone. A tag in STOP2 (production
+    # sleep, or asleep between wakes) cannot be reached that way - its debug
+    # port is off - so the later tries connect under reset, which wakes it.
     for ($try = 1; $try -le 4 -and $null -eq $dump; $try++) {
-        $dump = Invoke-Programmer @('-c', 'port=SWD', 'mode=HOTPLUG',
+        $mode = $(if ($try -eq 1) { 'mode=HOTPLUG' } else { 'mode=UR' })
+        $dump = Invoke-Programmer @('-c', 'port=SWD', $mode,
                                     '-r32', ('0x{0:X8}' -f $UID_ADDR), '12',
                                     '-r32', ('0x{0:X8}' -f $OTP_ID_ADDR), ($OTP_ID_SLOTS * 16).ToString()) -NoThrow
         if ($null -eq $dump) { Start-Sleep -Seconds 2 }
@@ -447,7 +464,7 @@ function Add-TtnImportRow([string] $devEui, [string] $serial) {
 
 function Find-FlashHex {
     if ($FlashHex -ne '') { return $FlashHex }
-    $dir = Join-Path $PSScriptRoot '..\Debug'
+    $dir = Join-Path $Here '..\Debug'
     $hex = Get-ChildItem -Path $dir -Filter 'frtag3_*_bl_*.hex' -ErrorAction SilentlyContinue |
            Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($hex) { return $hex.FullName }
@@ -477,13 +494,18 @@ function Open-Uart([string] $name) {
 
 # Read UART lines until one matches $pattern or $timeoutS runs out. Every line
 # goes to the run log. Returns the matching line (trimmed) or $null.
+#
+# The match is case-sensitive (-cmatch). PowerShell's -match ignores case, and
+# on the first real run (2026-12-09) 'gps: SESSION ' matched the tag's
+# "gps: session armed" line at the start of the boot fix, so step 3 went on
+# straight away and the kernel session of step 4 cancelled the fix.
 function Wait-Line([string] $pattern, [double] $timeoutS) {
     $deadline = (Get-Date).AddSeconds($timeoutS)
     while ((Get-Date) -lt $deadline) {
         try { $line = $script:Port.ReadLine() } catch [TimeoutException] { continue }
         $line = $line.TrimEnd("`r", "`n")
         Add-Content -Path $RunLog -Value ("UART< " + $line)
-        if ($line -match $pattern) { return $line }
+        if ($line -cmatch $pattern) { return $line }
     }
     return $null
 }
@@ -513,7 +535,7 @@ function Start-Otii {
     }
     if (-not (Test-Path $cli)) { Add-Note 'otiicli.exe not found - no power tests'; return $null }
 
-    $agent = Join-Path $PSScriptRoot 'otii_agent.lua'
+    $agent = Join-Path $Here 'otii_agent.lua'
     $pipe  = 'frtag3-otii-' + $PID
     $psi = New-Object System.Diagnostics.ProcessStartInfo $cli
     $psi.Arguments              = ('-n "{0}" {1}' -f $agent, $pipe)
@@ -605,8 +627,10 @@ function Reset-Target {
         Set-OtiiOrNote 'off'
         Start-Sleep -Seconds $POWER_OFF_S
         Set-OtiiOrNote 'on'
-    } elseif ($null -eq (Invoke-Programmer @('-c', 'port=SWD', 'mode=HOTPLUG', '-hardRst') -NoThrow)) {
-        Invoke-Programmer @('-c', 'port=SWD', 'mode=HOTPLUG', '-rst') | Out-Null
+    } else {
+        # Connect under reset: a HOTPLUG connect cannot reach a tag in STOP2
+        # (production sleep), which is where a secondary spends most of a run.
+        Invoke-Programmer @('-c', 'port=SWD', 'mode=UR', '-hardRst') | Out-Null
     }
 }
 
@@ -678,7 +702,7 @@ function Invoke-LabelPrint([string] $sn) {
         Add-Note "label not printed (-NoLabel) - print it with $reprint"
         return
     }
-    $cliArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'print_label.ps1'),
+    $cliArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Here 'print_label.ps1'),
                  $sn, '-Copies', $LabelCopies.ToString(), '-PreviewFile', (Join-Path $dir 'label.bmp'))
     if ($LabelPrinter -ne '') { $cliArgs += @('-Printer', $LabelPrinter) }
     Log "Printing label for $sn ..."
@@ -709,7 +733,7 @@ function Invoke-LabelPrint([string] $sn) {
 # notes.txt and print_label.cmd. Runs in the finally block, after the test-log
 # row is written, so the history in info.txt includes this run.
 function Write-UnitFolder {
-    if ($R.Result -eq 'DRYRUN') { return }
+    if ($DryRun) { return }   # a dry run leaves no record, even when it stops early
     $dir = Get-UnitFolder
     if (-not $dir) { return }   # aborted before the chip was identified
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -804,7 +828,7 @@ function Write-UnitFolder {
             'setlocal',
             'set "COPIES=%~1"',
             'if "%COPIES%"=="" set "COPIES=1"',
-            ('set "SCRIPT={0}"' -f (Join-Path $PSScriptRoot 'print_label.ps1')),
+            ('set "SCRIPT={0}"' -f (Join-Path $Here 'print_label.ps1')),
             'if not exist "%SCRIPT%" set "SCRIPT=%~dp0..\..\print_label.ps1"',
             ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" {0} -Copies %COPIES%{1}' -f $script:ChipSerial,
                 $(if ($LabelPrinter -ne '') { ' -Printer "' + $LabelPrinter + '"' } else { '' })),
@@ -1124,7 +1148,7 @@ finally {
     $R.Notes    = ($script:Notes -join '; ')
     $R.RunLog   = Split-Path $RunLog -Leaf
 
-    if ($R.Result -ne 'DRYRUN') {
+    if (-not $DryRun) {   # a dry run leaves no row, even when it stops early
         # Fixed column set so rows from different runs line up whatever a run
         # managed to fill in.
         # -Force on append: a log started before a column was added keeps its
