@@ -232,12 +232,15 @@ void HAL_SYSTEM_vEnterStop2(void)
      * All other pins (driven outputs such as the chip selects, enables, RF
      * switch and LEDs) keep their retained MODER and level across STOP2.
      *
-     * USART2 needs no explicit re-init: STOP2 retains both the APB1ENR clock-
-     * enable bit and the full USART2 register state (BRR, CR1, CR2, CR3).
-     * SystemClock_Config() above restores the APB bus, so USART2 is already live
-     * with its pre-sleep baud-rate and interrupt settings.  Calling HAL_UART_vInit()
-     * here would be actively harmful — it ends with __HAL_RCC_USART2_CLK_DISABLE()
-     * (boot-time design: clock off until vSetup/vEnable) which silences the TX path.
+     * The USARTs are NOT re-initialised here either, but not because STOP2
+     * keeps them: it does not. On the first V3 RevA secondary (2026-12-08)
+     * USART1 read back CR1 = 0 and BRR = 0 after a STOP2, having held its
+     * configuration before it. Each UART's owner restores it instead: the wake
+     * paths re-run HAL_UART_vInit() + DEBUG_vInit() for the debug UART before
+     * logging, and HAL_UART_vEnable() reconfigures USART1 at the start of every
+     * GNSS / fr9 session. Calling HAL_UART_vInit() here would also be wrong for
+     * a second reason - it ends with __HAL_RCC_USART2_CLK_DISABLE() (clock off
+     * until vSetup/vEnable), which would silence the TX path.
      *
      * SPI and ADC are NOT re-initialised here. Re-running their full init (the
      * ADC's includes a calibration) on every 1 Hz heartbeat wake was pure waste:

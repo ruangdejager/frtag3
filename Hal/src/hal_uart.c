@@ -8,8 +8,8 @@
  * USART1 = GPS / Farmranger UART (PB6/PB7), mutually exclusive by device role:
  * the GNSS receiver on a SECONDARY, the fr9 logger link on a PRIMARY. The pin
  * mapping is standard on both roles (PB6 = USART1_TX, PB7 = USART1_RX); what
- * differs per role is the baud (HAL_UART_vInit) and the pin electricals
- * (HAL_UART_vEnable).
+ * differs per role is the baud and the pin electricals, both applied when
+ * the owning driver enables the UART (HAL_UART_vEnable).
  *
  * Per-UART receive notifications are dispatched through weak callback stubs
  * (UART1_vNotifyOnRX / UART2_vNotifyOnRX). Override these in the application
@@ -40,7 +40,7 @@ static hal_uart_t *uart2_buffer = NULL;
 #define HAL_UART_TX_STALL_TIMEOUT_MS   2000U
 
 /* Device role, latched once at boot from the strap (HAL_UART_vSetRole) so the
- * USART1 baud (HAL_UART_vInit) and PB6/PB7 drive mode (HAL_UART_vEnable) can
+ * USART1 baud and PB6/PB7 drive mode (both in HAL_UART_vEnable) can
  * be chosen without re-reading PB12 — the strap pin is parked analog right
  * after that single read. The default (false, i.e. SECONDARY) deliberately
  * selects the GNSS pin configuration (PB7 no pull), so if USART1 were ever
@@ -48,11 +48,7 @@ static hal_uart_t *uart2_buffer = NULL;
  * line. */
 static bool s_bPrimaryRole = false;
 
-/* Set once HAL_UART_vInit() has configured USART1, at its first (boot) call.
- * Only ever written by HAL_UART_vInit(); see the comment there for why USART1
- * is configured exactly once. */
-static bool s_bUsart1Configured = false;
-
+static void HAL_UART_vConfigUsart1(void);
 static usart_buf_ptr_t UART_u8RxBufUsedSpace(hal_uart_t *pHandle);
 static usart_buf_ptr_t UART_u8RxBufFreeSpace(hal_uart_t *pHandle);
 
@@ -63,7 +59,7 @@ __attribute__((weak)) void UART2_vNotifyOnRX(void) {}
 /* --------------------------------------------------------------------------
  * HAL_UART_vSetRole
  * Latch the device role once, after it has been read from the strap at boot.
- * Lets HAL_UART_vInit() pick the USART1 baud and HAL_UART_vEnable() pick the
+ * Lets HAL_UART_vEnable() pick the USART1 baud and the
  * PB6/PB7 drive mode without touching PB12 again, so the strap pin can be
  * permanently parked after that single read.
  * -------------------------------------------------------------------------- */
@@ -80,38 +76,35 @@ void HAL_UART_vInit(void)
 {
     LL_USART_InitTypeDef USART_InitStruct = {0};
 
-    /* Snapshot whether USART1 (GPS on a secondary, Farmranger on a primary) is
-     * already clocked — i.e. its owning driver has it powered and may be
-     * actively transmitting right now. This function is called from the
-     * wake-path tasks (schedule / AppTask) mainly to re-arm the debug UART
-     * after STOP2, but it also re-inits USART1 and clock-gates it at the end.
-     * Doing that to a USART1 another task is mid-transmit on kills the TX
-     * clock, so its ISR never drains the ring and HAL_UART_vTxPutBuffer()
-     * spins forever — hanging the GPS dispatcher while it holds xGpsLock:
-     * the deep-sleep lock never releases (no STOP2, red LED stays on) and the
-     * next GPS_vRequestFix() blocks on that mutex, so scheduled discovery
-     * wakes stop. So only (re)configure USART1 when it is IDLE; when it's in
-     * use, leave it entirely to its owner. USART1's baud/mode registers are
-     * retained across STOP2 and clock-gating, so the boot-time init (the one
-     * call where USART1 is guaranteed idle) is all it ever needs.
+    /* This function configures the debug UART (USART2) only. It is called at
+     * boot and again from the wake-path tasks (schedule / AppTask,
+     * FARMRANGER_vUartOnWake) to re-arm the debug UART after STOP2.
      *
-     * The idle snapshot alone was not enough. It is a check-then-act: the
-     * wake-path callers (DeviceDiscovery AppTask / CheckWakeupSched,
-     * FARMRANGER_vUartOnWake) run at osPriorityNormal, the same priority as
-     * the GPS dispatcher, with tick time-slicing on. A task switch between
-     * this read and the __HAL_RCC_USART1_CLK_DISABLE() at the bottom let the
-     * dispatcher enable USART1 and start a GNSS session, which this code then
-     * clock-gated underneath it: a dead GNSS UART for the whole session (the
-     * VALSET dropped after the 2 s TX stall, then a TTFF timeout). So USART1 is
-     * now configured once, at the first call - init.c's boot call, made from
-     * the init task before any USART1 owner exists - and never touched again.
-     * Later calls cannot race because they no longer go near USART1 at all.
-     * Nothing needs the re-init: HAL_UART_vDisable() only clears UE and gates
-     * the clock, the configuration registers keep their boot values, and
-     * HAL_UART_vEnable() sets UE again. The idle snapshot stays as a second
-     * guard on that first call. */
-    bool bUsart1Idle = (__HAL_RCC_USART1_IS_CLK_ENABLED() != 1);
-
+     * USART1 (GPS on a secondary, Farmranger on a primary) is deliberately
+     * not touched here: it is configured by its owner, in HAL_UART_vEnable(),
+     * at the start of every session. History, so neither mistake comes back:
+     *
+     * 1. frtag2 re-initialised USART1 here on every call, guarded by an "is
+     *    its clock off" idle snapshot. That is a check-then-act: the wake-path
+     *    callers run at osPriorityNormal, the same priority as the GPS
+     *    dispatcher, with tick time-slicing on, so a task switch between the
+     *    check and the clock-gate at the bottom let the dispatcher start a
+     *    GNSS session that this code then clock-gated underneath it - a dead
+     *    GNSS UART for the whole session (VALSET dropped after the 2 s TX
+     *    stall, then a TTFF timeout), or a dispatcher hung under xGpsLock.
+     *
+     * 2. frtag3 then configured USART1 once, at the boot call, assuming its
+     *    registers survive STOP2. They do not. Found on the first V3 RevA
+     *    secondary (2026-12-08): the GNSS session in the boot window, before
+     *    any STOP2, got its UBX ACKs, but every session after the first STOP2
+     *    (the shake exit from production sleep, the scheduled pre-trigger
+     *    fix) stalled each VALSET frame for the full 2 s TX timeout, got no
+     *    ACK, ran out its TTFF with "no NMEA epoch completed" and ended with
+     *    "pmreq tx timeout" - a USART that had lost its configuration.
+     *
+     * Configuring in HAL_UART_vEnable() fixes both: only the owning driver
+     * calls it, from the task that is about to use the UART, so nothing can
+     * race it, and it runs after whatever STOP2 came before. */
     __HAL_RCC_USART2_CLK_ENABLE();
 
     /* Debug UART (USART2, PA2/PA3) — debug log and FrKernel console only. The
@@ -131,65 +124,71 @@ void HAL_UART_vInit(void)
     NVIC_SetPriority(BSP_DEBUG_USART_IRQn,
                      NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 6, 0));
 
-    /* GPS / Farmranger UART (USART1), mutually exclusive by device role:
-     * a SECONDARY runs GNSS at BSP_GPS_UART_BAUD, the MIA-M10Q factory
-     * default of 38400 (the
-     * firmware never changes the receiver's baud: the cold-start VALSET set
-     * in GPS.c carries no CFG-UART1-BAUDRATE key); a PRIMARY has no GNSS
-     * fitted and uses this UART as the Farmranger link to the fr9 board, whose
-     * UART is fixed at 115200. The role was latched once at boot from the
-     * strap (HAL_UART_vSetRole, fed by DEVICE_DISCOVERY_vConfigDeviceRole),
-     * and the strap pin (PB12) has since been parked analog — so use the
-     * cached role here instead of re-reading it. This and every wake-path
-     * re-init therefore leave PB12 untouched.
-     *
-     * Pin mapping is STANDARD on both roles: PB6 = USART1_TX, PB7 = USART1_RX.
-     * frtag2 primaries set CR2.SWAP because the harness to the fr9 crossed
-     * TX/RX the opposite way to the GNSS wiring. On frtag3 that crossing is
-     * being fixed on the fr9 side, so the tag leaves SWAP at its reset value
-     * and the only per-role difference left is electrical (the PB7 pull, plus
-     * the PB6 output type, which is push-pull on both roles on the final
-     * boards), applied in HAL_UART_vEnable(). This is a
-     * deployment-order dependency and a hardware-compatibility requirement: a
-     * frtag3 primary paired with an fr9 (or a harness) that still crosses
-     * TX/RX never receives RDY, so every logger session — upload, timestamp
-     * and settings sync, OTA pull — fails, with the "RDY not received" log
-     * line and the per-step failures behind it to show for it. Worse, the old
-     * crossing puts the fr9's TX on PB6, which is push-pull on a primary
-     * (BSP_GPS_UART_TX_MODE_FR9), so the two outputs fight on every 0 bit
-     * either side sends. Only pair a frtag3 primary with a corrected fr9;
-     * there is no firmware fallback.
-     *
-     * Done once, at the boot call (see s_bUsart1Configured above), and
-     * skipped if USART1 is somehow already in use even then. */
-    if (!s_bUsart1Configured && bUsart1Idle)
-    {
-        s_bUsart1Configured = true;
-
-        __HAL_RCC_USART1_CLK_ENABLE();
-
-        bool bPrimary = s_bPrimaryRole;
-
-        USART_InitStruct.BaudRate = bPrimary ? BSP_FARMRANGER_UART_BAUD : BSP_GPS_UART_BAUD;
-        LL_USART_Init(BSP_GPS_USART_INSTANCE, &USART_InitStruct);
-        LL_USART_SetHWFlowCtrl(BSP_GPS_USART_INSTANCE, LL_USART_HWCONTROL_NONE);
-        LL_USART_ConfigAsyncMode(BSP_GPS_USART_INSTANCE);
-        /* Standard TX/RX mapping on both roles (see above). SWAP resets to 0,
-         * the frtag3 bootloader runs HAL_DeInit() (a forced peripheral reset)
-         * before jumping here, and nothing in this firmware sets it, so this
-         * line records the intent rather than changing anything. The bit is
-         * only writable while UE = 0, which holds at the boot call and on the
-         * first re-init after HAL_UART_vDisable() has cleared UE. */
-        LL_USART_SetTXRXSwap(BSP_GPS_USART_INSTANCE, LL_USART_TXRX_STANDARD);
-        LL_USART_Enable(BSP_GPS_USART_INSTANCE);
-        NVIC_SetPriority(BSP_GPS_USART_IRQn,
-                         NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 6, 0));
-
-        /* Leave the clock disabled until needed — re-enabled by HAL_UART_vSetup */
-        __HAL_RCC_USART1_CLK_DISABLE();
-    }
-
     __HAL_RCC_USART2_CLK_DISABLE();
+}
+
+/* --------------------------------------------------------------------------
+ * HAL_UART_vConfigUsart1
+ * Full USART1 configuration (baud, frame, async mode, pin mapping). Called
+ * only from HAL_UART_vEnable(), with the USART1 clock on and UE clear, which
+ * LL_USART_Init() requires. See HAL_UART_vInit() for why it runs on every
+ * enable rather than once at boot.
+ *
+ * GPS / Farmranger UART (USART1), mutually exclusive by device role:
+ * a SECONDARY runs GNSS at BSP_GPS_UART_BAUD, the MIA-M10Q factory
+ * default of 38400 (the
+ * firmware never changes the receiver's baud: the cold-start VALSET set
+ * in GPS.c carries no CFG-UART1-BAUDRATE key); a PRIMARY has no GNSS
+ * fitted and uses this UART as the Farmranger link to the fr9 board, whose
+ * UART is fixed at 115200. The role was latched once at boot from the
+ * strap (HAL_UART_vSetRole, fed by DEVICE_DISCOVERY_vConfigDeviceRole),
+ * and the strap pin (PB12) has since been parked analog — so use the
+ * cached role here instead of re-reading it, which leaves PB12 untouched.
+ *
+ * Pin mapping is STANDARD on both roles: PB6 = USART1_TX, PB7 = USART1_RX.
+ * frtag2 primaries set CR2.SWAP because the harness to the fr9 crossed
+ * TX/RX the opposite way to the GNSS wiring. On frtag3 that crossing is
+ * being fixed on the fr9 side, so the tag leaves SWAP at its reset value
+ * and the only per-role difference left is electrical (the PB7 pull, plus
+ * the PB6 output type, which is push-pull on both roles on the final
+ * boards), applied in HAL_UART_vEnable(). This is a
+ * deployment-order dependency and a hardware-compatibility requirement: a
+ * frtag3 primary paired with an fr9 (or a harness) that still crosses
+ * TX/RX never receives RDY, so every logger session — upload, timestamp
+ * and settings sync, OTA pull — fails, with the "RDY not received" log
+ * line and the per-step failures behind it to show for it. Worse, the old
+ * crossing puts the fr9's TX on PB6, which is push-pull on a primary
+ * (BSP_GPS_UART_TX_MODE_FR9), so the two outputs fight on every 0 bit
+ * either side sends. Only pair a frtag3 primary with a corrected fr9;
+ * there is no firmware fallback.
+ * -------------------------------------------------------------------------- */
+static void HAL_UART_vConfigUsart1(void)
+{
+    LL_USART_InitTypeDef USART_InitStruct = {0};
+
+    USART_InitStruct.BaudRate            = s_bPrimaryRole ? BSP_FARMRANGER_UART_BAUD
+                                                          : BSP_GPS_UART_BAUD;
+    USART_InitStruct.DataWidth           = LL_USART_DATAWIDTH_8B;
+    USART_InitStruct.StopBits            = LL_USART_STOPBITS_1;
+    USART_InitStruct.Parity              = LL_USART_PARITY_NONE;
+    USART_InitStruct.TransferDirection   = LL_USART_DIRECTION_TX_RX;
+    USART_InitStruct.HardwareFlowControl = LL_USART_HWCONTROL_NONE;
+    USART_InitStruct.OverSampling        = LL_USART_OVERSAMPLING_16;
+
+    LL_USART_Init(BSP_GPS_USART_INSTANCE, &USART_InitStruct);
+    LL_USART_SetHWFlowCtrl(BSP_GPS_USART_INSTANCE, LL_USART_HWCONTROL_NONE);
+    LL_USART_ConfigAsyncMode(BSP_GPS_USART_INSTANCE);
+    /* Standard TX/RX mapping on both roles (see above). SWAP resets to 0 and
+     * nothing in this firmware sets it, so this line records the intent
+     * rather than changing anything. Like the rest of this function it needs
+     * UE = 0, which the caller guarantees. */
+    LL_USART_SetTXRXSwap(BSP_GPS_USART_INSTANCE, LL_USART_TXRX_STANDARD);
+    /* HAL_UART_vSetup() enables RXNE, but a primary binds its handle once at
+     * init and again on each wake, not before every enable, so set it here
+     * too rather than rely on the bind having followed the last STOP2. */
+    LL_USART_EnableIT_RXNE(BSP_GPS_USART_INSTANCE);
+    NVIC_SetPriority(BSP_GPS_USART_IRQn,
+                     NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 6, 0));
 }
 
 /* --------------------------------------------------------------------------
@@ -303,6 +302,14 @@ void HAL_UART_vEnable(hal_uart_t *drv)
             break;
         case GPS_UART:
             __HAL_RCC_USART1_CLK_ENABLE();
+            /* Reconfigure on every enable: STOP2 does not keep USART1's
+             * configuration (see HAL_UART_vInit). UE is clear here - after
+             * HAL_UART_vDisable() or after STOP2 - so LL_USART_Init() is
+             * allowed; the check only keeps a double enable from tripping
+             * over a running USART. */
+            if (!LL_USART_IsEnabled(BSP_GPS_USART_INSTANCE))
+                HAL_UART_vConfigUsart1();
+
             /* PB7 = USART1_RX: GNSS TXD on a secondary, fr9 TX on a primary.
              * The output type is irrelevant for a receive pin; AF_PP is the
              * neutral choice. */

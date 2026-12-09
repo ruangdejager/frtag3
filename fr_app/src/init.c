@@ -82,8 +82,8 @@ void INIT_vInitialization(void *parameters)
     /* Determine primary / secondary role before UART init. This is the only
      * read of the role strap (PB12); it parks the pin analog immediately after,
      * so latch the role into the UART layer here for the USART1 baud and
-     * PB6/PB7 drive mode choice rather than having HAL_UART_vInit() re-read the
-     * strap on every (re-)init. */
+     * PB6/PB7 drive mode choice rather than having HAL_UART_vEnable() re-read the
+     * strap on every session. */
     DEVICE_DISCOVERY_vConfigDeviceRole();
     HAL_UART_vSetRole(DEVICE_DISCOVERY_eGetDeviceRole() == DEVICE_ROLE_PRIMARY);
 

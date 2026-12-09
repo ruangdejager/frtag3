@@ -60,9 +60,9 @@ typedef struct Usart_and_buffer
 } hal_uart_t;
 
 void HAL_UART_vInit(void);
-/* Latch the device role (read once from the strap at boot) so HAL_UART_vInit()
- * can choose the USART1 baud and HAL_UART_vEnable() the PB6/PB7 drive mode
- * without re-reading PB12. Call before the first HAL_UART_vInit() and before
+/* Latch the device role (read once from the strap at boot) so HAL_UART_vEnable()
+ * can choose the USART1 baud and the PB6/PB7 drive mode
+ * without re-reading PB12. Call before
  * any HAL_UART_vEnable() of GPS_UART; until then the default is the SECONDARY
  * (GNSS) configuration. */
 void HAL_UART_vSetRole(bool bPrimary);

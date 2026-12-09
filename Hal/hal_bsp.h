@@ -193,10 +193,10 @@ static inline void BSP_LED_Toggle(Led_TypeDef led)
  * fixed on the fr9 side instead. A frtag3 primary therefore needs an fr9 that
  * carries that fix - against an unfixed fr9 the two TX lines face each other,
  * the fr9 never answers RDY, and every logger session fails. See
- * HAL_UART_vInit() in hal_uart.c.
+ * HAL_UART_vConfigUsart1() in hal_uart.c.
  *
- * What does differ per role is the baud (HAL_UART_vInit) and the pin
- * electricals (HAL_UART_vEnable), both defined below.
+ * What does differ per role is the baud and the pin
+ * electricals, both applied by HAL_UART_vEnable() and defined below.
  * ----------------------------------------------------------------------- */
 #define BSP_GPS_USART_INSTANCE      USART1
 #define BSP_GPS_USART_IRQn          USART1_IRQn

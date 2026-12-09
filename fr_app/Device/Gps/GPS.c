@@ -1340,8 +1340,15 @@ bool GPS_bParseNmeaMsgGsv(char *pNmeaMsg, gnss_sol_t *pSol)
         }
     }
 
+    /* NMEA 4.11 signal ID. GPS-only, so only L1C/A ('1') carries satellites,
+     * but with no satellite in view the MIA-M10Q sends a single empty GSV
+     * with signal ID '0' ("$GPGSV,1,1,00,0*65", seen on the first V3 RevA
+     * secondary, 2026-12-08). Rejecting that one meant no RMC+GSV epoch could
+     * complete until a satellite came into view, so a cold start under a poor
+     * sky ran out its TTFF as "no NMEA epoch completed" with no satellite
+     * counts to show for it. */
     if (!__bFindNext_P(&p, ",", true)) return false;
-    if (*p != '1') return false;
+    if ((*p != '1') && !((*p == '0') && (u8SvInView == 0U))) return false;
 
     if (u8totalNumberOfMsgs == u8msgNumber)
     {
