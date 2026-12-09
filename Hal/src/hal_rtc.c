@@ -53,6 +53,7 @@ void HAL_RTC_vInit(void)
 void HAL_RTCEx_WakeUpTimerEventCallback(RTC_HandleTypeDef *hrtc)
 {
     hal_rtc_counter++;
+    HAL_SYSTEM_vOnRtcTick();   /* times the 1 Hz "awake" LED flash */
 
     /* Notify the heartbeat task — osThreadFlagsSet is ISR-safe in CMSIS v2 */
     osThreadId_t task = PLATFORM_tGetHeartbeatDispatchTaskHandle();

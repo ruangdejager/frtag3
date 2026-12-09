@@ -10,6 +10,7 @@
 #include "hal_bsp.h"
 #include "hal_gpio.h"
 #include "hal_adc.h"
+#include "hal_system.h"
 
 #define BAT_DRIVER_vEnableBiasCircuit()     HAL_GPIO_WritePin(BSP_BAT_BIAS_ENABLE_PORT, BSP_BAT_BIAS_ENABLE_PIN, SET)
 #define BAT_DRIVER_vDisableBiasCircuit()    HAL_GPIO_WritePin(BSP_BAT_BIAS_ENABLE_PORT, BSP_BAT_BIAS_ENABLE_PIN, RESET)
@@ -23,5 +24,9 @@
 
 #define BAT_DRIVER_vStartConversion()       HAL_ADC_vStartConversion(BAT_VOLTAGE_CHANNEL)
 #define BAT_DRIVER_u16GetResult()           HAL_ADC_u16GetResult()
+
+/* Sleep-indicator LED lit for the duration of a sample on a sleeping device:
+ * the 10 s "asleep" flash (hal_system.c). */
+#define BAT_DRIVER_vMeasureIndicator(on)    HAL_SYSTEM_vSetMeasureIndicator(on)
 
 #endif /* WORKER_BATTERY_BATTERY_DRIVER_H_ */

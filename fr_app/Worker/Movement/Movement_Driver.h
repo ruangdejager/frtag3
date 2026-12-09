@@ -26,7 +26,7 @@
  * LED is NOT the current sleep indicator (HAL_SYSTEM_eGetSleepIndicatorLed):
  * green normally (indicator is red), but red instead during
  * ProductionSleep/SolarSleep (indicator is green there) — otherwise the
- * STOP2 entry/exit and 2 Hz lock-held pulsing that also drive green in
+ * STOP2 entry/exit and 1 Hz lock-held flashing that also drive green in
  * that mode would stomp this flash and the operator shaking the device
  * awake would never see step confirmation. */
 static inline void MOVE_DRIVER_vLedOn(void)

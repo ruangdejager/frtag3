@@ -29,21 +29,35 @@ static volatile HalSystemSleepLed_e eSleepLed = HAL_SYSTEM_SLEEP_LED_RED;
 
 /* Sleep-indicator LED duty control (power saving).
  *
- * The LED still means the same thing — off in STOP2, a pulse when awake — but
- * at a much lower duty than the old on-every-wake (~1 Hz) blink:
- *   - STOP2 sleeping (no lock): pulse only once per SLEEP_PULSE_WAKE_DIVIDER
- *     STOP2 wakes, i.e. roughly every 3 s at the 1 Hz heartbeat, ~3x less
- *     LED-on time.
- *   - Lock held (never enters STOP2): a short 2 Hz flash (below) instead of
- *     solid on — far less duty than solid-on and visually distinct from the
- *     slow 3 s sleep pulse, so a stuck/awake device is obvious.
+ * The LED still means the same thing - off in STOP2, a flash when awake - at a
+ * low duty:
+ *   - Lock held (never enters STOP2, "on"): one short flash per second, lit
+ *     on the 1 Hz RTC heartbeat tick (HAL_SYSTEM_vOnRtcTick) for
+ *     LIGHT_PULSE_ON_MS.
+ *   - STOP2 sleeping between wakes: one flash every 10 s, lit while the
+ *     battery worker samples the ADC (HAL_SYSTEM_vSetMeasureIndicator), so
+ *     the LED is on only while the MCU is awake for that measurement anyway
+ *     (~45 ms: the divider bias settle plus two conversions). A role without
+ *     a battery sampler (the primary) never calls it and falls back to a
+ *     pulse on every SLEEP_PULSE_WAKE_DIVIDER-th STOP2 wake, the same 10 s.
+ * Until 2026-12-09 these were a 2 Hz flash and a pulse every 3rd wake; the
+ * slower patterns were asked for to cut LED current and to tie each flash to
+ * something the device is doing.
  * Both patterns drive whichever LED eSleepLed currently selects, so the
  * ProductionSleep red<->green swap keeps working. */
-#define SLEEP_PULSE_WAKE_DIVIDER   3U      /* STOP2 wakes per LED pulse (~3 s @1 Hz) */
-#define LIGHT_PULSE_PERIOD_MS      500U    /* 2 Hz repeat rate                       */
-#define LIGHT_PULSE_ON_MS          20U     /* ... short on-flash each period         */
+#define SLEEP_PULSE_WAKE_DIVIDER   10U     /* fallback: STOP2 wakes per pulse (10 s @1 Hz) */
+#define LIGHT_PULSE_ON_MS          20U     /* flash length after each RTC tick, ms (= ticks) */
 
 static uint8_t u8SleepPulseWakeCount = 0U;
+
+/* FreeRTOS tick count (1 tick = 1 ms) at the last 1 Hz RTC wakeup, written
+ * from the RTC ISR. */
+static volatile uint32_t u32LastRtcTick = 0U;
+
+/* Battery-sample indication. bMeasureOwner latches on the first call: from
+ * then on the STOP2 pulse comes from the measurement, not the wake divider. */
+static volatile bool bMeasureOwner  = false;
+static volatile bool bMeasureActive = false;
 
 /* GPS-powered indication: while the GNSS module is on, the companion LED
  * (the one that isn't the sleep indicator) flashes in step with the
@@ -94,6 +108,17 @@ void HAL_SYSTEM_vSetGpsActive(bool bActive)
         if (eSleepLed == HAL_SYSTEM_SLEEP_LED_RED) BSP_LED_Off(LED_GREEN);
         else                                       BSP_LED_Off(LED_RED);
     }
+}
+
+void HAL_SYSTEM_vOnRtcTick(void)
+{
+    u32LastRtcTick = (uint32_t)xTaskGetTickCountFromISR();
+}
+
+void HAL_SYSTEM_vSetMeasureIndicator(bool bActive)
+{
+    bMeasureOwner  = true;
+    bMeasureActive = bActive;
 }
 
 void HAL_SYSTEM_vSetSleepIndicatorLed(HalSystemSleepLed_e eLed)
@@ -254,11 +279,10 @@ void HAL_SYSTEM_vEnterStop2(void)
     HAL_GPIO_OnWake();
     HAL_ADC_vMarkParked();   /* ADC: restore + recalibrate on first HAL_ADC_vLock  */
 
-    /* Pulse the indicator only every Nth wake, not every wake: a brief on this
-     * wake (the next STOP2 entry above turns it off again), so the LED blips
-     * ~once every 3 s at the 1 Hz heartbeat instead of every second — same
-     * "alive & sleeping" signal, ~3x less LED-on time. */
-    if (++u8SleepPulseWakeCount >= SLEEP_PULSE_WAKE_DIVIDER)
+    /* Fallback sleep pulse, only for a role whose battery worker never drives
+     * the measurement indicator: lit for this wake (the next STOP2 entry
+     * above turns it off again) on every Nth wake, ~every 10 s. */
+    if (!bMeasureOwner && (++u8SleepPulseWakeCount >= SLEEP_PULSE_WAKE_DIVIDER))
     {
         u8SleepPulseWakeCount = 0U;
         HAL_SYSTEM_vSleepLedOn();
@@ -332,15 +356,25 @@ void vPortSuppressTicksAndSleep(TickType_t xExpectedIdleTime)
     {
         /* ---- LIGHT path: core-gated WFI, SysTick keeps running ---- */
 
-        /* A sleep lock is held (or init isn't ready): we are NOT sleeping, so
-         * pulse the indicator at 2 Hz instead of leaving it solid on — halves
-         * the LED duty and makes "awake/locked" visually distinct from the slow
-         * 3 s STOP2 sleep pulse. Phase is taken from the RTC clock (not a
-         * per-call counter) so it stays a clean 2 Hz regardless of how often
-         * this idle hook runs; with SysTick live it re-runs ~every ms while
-         * idle-but-locked, which renders it smoothly. Register-only work, safe
+        /* Not sleeping: a sleep lock is held (or init isn't ready).
+         *
+         * The battery worker's sample is the one lock that belongs to a
+         * sleeping device: with only that lock held (count 1), the LED stays
+         * lit for the whole measurement - the 10 s sleep flash. Under any
+         * other lock the device is "on", and the LED flashes for
+         * LIGHT_PULSE_ON_MS after each 1 Hz RTC tick, so a sample taken
+         * while on does not show.
+         *
+         * With SysTick live this hook re-runs ~every ms while idle-but-locked,
+         * which renders the flash edges cleanly. Register-only work, safe
          * inside the cpsid-i critical section. */
-        if ((HAL_RTC_u32GetMsOfDay() % LIGHT_PULSE_PERIOD_MS) < LIGHT_PULSE_ON_MS)
+        bool bOn;
+        if (bMeasureActive && (gSleepLockCount <= 1U))
+            bOn = true;
+        else
+            bOn = ((uint32_t)xTaskGetTickCount() - u32LastRtcTick) < LIGHT_PULSE_ON_MS;
+
+        if (bOn)
             HAL_SYSTEM_vSleepLedOn();
         else
             HAL_SYSTEM_vSleepLedOff();

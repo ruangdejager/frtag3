@@ -53,7 +53,7 @@ void HAL_SYSTEM_vSetSleepIndicatorLed(HalSystemSleepLed_e eLed);
  * (Movement_Driver.h) reads this to always blink the OTHER LED, so it's never
  * fighting the sleep indicator for the same physical LED — e.g. during
  * ProductionSleep/SolarSleep the indicator owns green, so the shake flash
- * moves to red instead of being stomped by the STOP2 entry/exit and 2 Hz
+ * moves to red instead of being stomped by the STOP2 entry/exit and 1 Hz
  * lock-held pulsing that also drive green in that mode. */
 HalSystemSleepLed_e HAL_SYSTEM_eGetSleepIndicatorLed(void);
 
@@ -63,5 +63,16 @@ HalSystemSleepLed_e HAL_SYSTEM_eGetSleepIndicatorLed(void);
  * power-on/off so this HAL layer needs no device-layer dependency; the
  * falling edge forces the companion LED off so it can't be left lit. */
 void HAL_SYSTEM_vSetGpsActive(bool bActive);
+
+/* 1 Hz RTC heartbeat tick, called from the RTC wakeup ISR (hal_rtc.c). While
+ * the device is held awake the sleep indicator flashes briefly on each tick. */
+void HAL_SYSTEM_vOnRtcTick(void);
+
+/* Battery-sample indication, driven by the battery worker around each ADC
+ * sample (every 10 s). On a sleeping device (no other sleep lock held) the
+ * sleep indicator is lit for the duration of the measurement: that is the
+ * 10 s "asleep" flash. The first call also retires the fallback pulse on
+ * every 10th STOP2 wake, which a role without a battery sampler keeps. */
+void HAL_SYSTEM_vSetMeasureIndicator(bool bActive);
 
 #endif /* INC_HAL_SYSTEM_H_ */

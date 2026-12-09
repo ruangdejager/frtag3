@@ -174,6 +174,7 @@ static void BAT_vSampleTask(void *pvParameters)
 
         HAL_ADC_vLock();
         SYSTEM_vSleepLockAcquire();
+        BAT_DRIVER_vMeasureIndicator(true);   /* the 10 s sleep flash */
 
         /* Enable bias and wait for the divider to settle */
         BAT_DRIVER_vEnableBiasCircuit();
@@ -215,6 +216,7 @@ static void BAT_vSampleTask(void *pvParameters)
         /* ADC and sleep no longer needed — the VDDA/divider math below is
          * pure arithmetic. Release before computing so the shared ADC and
          * STOP2 are freed as early as possible. */
+        BAT_DRIVER_vMeasureIndicator(false);
         SYSTEM_vSleepLockRelease();
         HAL_ADC_vUnlock();
 
