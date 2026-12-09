@@ -53,18 +53,40 @@
 #ifndef HAL_BSP_H_
 #define HAL_BSP_H_
 
+#include <stdbool.h>
 #include "stm32wlxx_hal.h"
 #include "build_config.h"   /* ENABLE_LEDS */
 
 /* -----------------------------------------------------------------------
  * LED
  *
- * Three LED pins on both roles, all active high (pin high = LED on):
+ * Three LED pins on both roles, all active high (pin high = LED on). Which pin
+ * is green depends on the role:
  *
- *   PB5  red      both roles
- *   PB8  green    both roles (PB8 carried the yellow LED on frtag2; LED_GREEN
- *                 keeps the enum value (1) that LED_YELLOW had)
- *   PB4  LED_AUX  BLUE on a secondary, YELLOW on a primary
+ *             SECONDARY          PRIMARY
+ *   PB5       red                red
+ *   PB4       green (LED_GREEN)  yellow (LED_AUX)
+ *   PB8       blue  (LED_AUX)    green  (LED_GREEN)
+ *
+ * LED_GREEN keeps the enum value (1) that LED_YELLOW had on frtag2, where PB8
+ * carried the yellow LED. LED_AUX is blue on a secondary, yellow on a primary.
+ *
+ * The secondary's green and blue are crossed against its schematic, which
+ * puts green on PB8 and blue on PB4. On the first V3 RevA secondary
+ * (2026-12-08) the production-sleep indicator, which drives LED_GREEN, blinked
+ * blue with PB8 as LED_GREEN: the green and blue dies of the RGB package do
+ * not sit where the schematic symbol puts them. The firmware absorbs it so
+ * every LED_GREEN user (sleep indicator, self-test codes, GPS companion
+ * blink, shake confirmation) shows green on both roles. Fix the symbol or the
+ * routing at the next hardware revision and drop the per-role map then. The
+ * primary's discrete LEDs follow the schematic.
+ *
+ * The role is not known when the LEDs are first driven (HAL_GPIO_vInit runs
+ * before the clock is up and the role strap is read later, in init.c), so the
+ * map starts out as the SECONDARY one - the role whose boot indicator a
+ * production station watches - and BSP_LED_vSetRole() latches the real role
+ * once it is read, moving the current PB4/PB8 levels with it. Until then a
+ * primary's boot indicator shows yellow where it will later show green.
  *
  * The drive differs per board but not the polarity. On a SECONDARY the three
  * are the dies of one RGB package (IN-P55TATRGB) whose anodes sit on VBAT
@@ -73,17 +95,16 @@
  * three discrete LEDs driven straight from the pin through a series resistor
  * to ground. Either way, low or analog = off.
  *
- * LED_AUX was an unused pin (PB4, parked analog) until the final layout put an
- * LED on it. Nothing in the application lights it yet; it is initialised off,
- * is not part of the boot indicator, and is available through the same
- * BSP_LED_* calls as the other two.
+ * LED_AUX is lit only by the radio test modes (RadioTestMode.c). It is
+ * initialised off and is not part of the boot indicator.
  * ----------------------------------------------------------------------- */
-#define BSP_LED_RED_PORT        GPIOB
-#define BSP_LED_RED_PIN         GPIO_PIN_5
-#define BSP_LED_GREEN_PORT      GPIOB
-#define BSP_LED_GREEN_PIN       GPIO_PIN_8
-#define BSP_LED_AUX_PORT        GPIOB
-#define BSP_LED_AUX_PIN         GPIO_PIN_4
+#define BSP_LED_PORT                    GPIOB
+#define BSP_LED_RED_PIN                 GPIO_PIN_5
+#define BSP_LED_GREEN_PIN_SECONDARY     GPIO_PIN_4
+#define BSP_LED_AUX_PIN_SECONDARY       GPIO_PIN_8
+#define BSP_LED_GREEN_PIN_PRIMARY       GPIO_PIN_8
+#define BSP_LED_AUX_PIN_PRIMARY         GPIO_PIN_4
+#define BSP_LED_ALL_PINS                (GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_8)
 
 typedef enum {
     LED_RED    = 0,
@@ -91,14 +112,27 @@ typedef enum {
     LED_AUX    = 2,   /* blue (secondary) / yellow (primary) */
 } Led_TypeDef;
 
-/* All three LEDs are on GPIOB; this maps an LED to its pin. */
+/* LED map role: false = SECONDARY map (the default until the role is read),
+ * true = PRIMARY map. Defined in hal_gpio.c; written only by
+ * BSP_LED_vSetRole(). */
+extern volatile bool g_bBspLedPrimaryMap;
+
+/* Latch the device role into the LED map, once, right after the role strap is
+ * read (init.c, next to HAL_UART_vSetRole). If the map changes it moves the
+ * current PB4/PB8 levels across, so whatever LED_GREEN / LED_AUX state was set
+ * before the latch (the boot indicator) stays shown in the same colour. */
+void BSP_LED_vSetRole(bool bPrimary);
+
+/* All three LEDs are on GPIOB; this maps an LED to its pin for the latched
+ * role. */
 static inline uint16_t BSP_LED_u16Pin(Led_TypeDef led)
 {
+    const bool bPrimary = g_bBspLedPrimaryMap;
     switch (led)
     {
         case LED_RED:   return BSP_LED_RED_PIN;
-        case LED_GREEN: return BSP_LED_GREEN_PIN;
-        default:        return BSP_LED_AUX_PIN;
+        case LED_GREEN: return bPrimary ? BSP_LED_GREEN_PIN_PRIMARY : BSP_LED_GREEN_PIN_SECONDARY;
+        default:        return bPrimary ? BSP_LED_AUX_PIN_PRIMARY   : BSP_LED_AUX_PIN_SECONDARY;
     }
 }
 
@@ -129,7 +163,7 @@ static inline void BSP_LED_Init(Led_TypeDef led)
     gpio.Pull  = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     __HAL_RCC_GPIOB_CLK_ENABLE();
-    gpio.Pin = BSP_LED_RED_PIN | BSP_LED_GREEN_PIN | BSP_LED_AUX_PIN;
+    gpio.Pin = BSP_LED_ALL_PINS;
     HAL_GPIO_Init(GPIOB, &gpio);
     /* PB4 resets as AF0 NJTRST with its internal pull-up on, and the vendor
      * HAL_GPIO_Init() leaves PUPDR alone in analog mode; clear it so the pull

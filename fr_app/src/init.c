@@ -86,6 +86,10 @@ void INIT_vInitialization(void *parameters)
      * strap on every session. */
     DEVICE_DISCOVERY_vConfigDeviceRole();
     HAL_UART_vSetRole(DEVICE_DISCOVERY_eGetDeviceRole() == DEVICE_ROLE_PRIMARY);
+    /* The LED map too: green is PB4 on a secondary but PB8 on a primary (see
+     * LED in hal_bsp.h). Until this line the boot indicator ran on the
+     * secondary map. */
+    BSP_LED_vSetRole(DEVICE_DISCOVERY_eGetDeviceRole() == DEVICE_ROLE_PRIMARY);
 
     /* The two roles also run from different rails (secondary 1.8 V, primary
      * 3.0 V), which sets how high the radio may drive its TCXO supply. Latch

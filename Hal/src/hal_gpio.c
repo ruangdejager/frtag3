@@ -33,6 +33,38 @@
 
 static bool bLedsAllowed = true;
 
+/* LED map role, see LED in hal_bsp.h. Starts as the SECONDARY map. */
+volatile bool g_bBspLedPrimaryMap = false;
+
+/* --------------------------------------------------------------------------
+ * BSP_LED_vSetRole
+ * Latch the role into the LED map. When the map changes (a primary), the
+ * PB4 and PB8 output levels are exchanged in one BSRR write with interrupts
+ * masked, so LED_GREEN and LED_AUX keep the state they were given before the
+ * latch, and nothing (the idle task's sleep-indicator pulse) can set an LED
+ * between the level read and the map change. With LEDs compiled out the pins
+ * are analog and the levels mean nothing, so only the map changes.
+ * -------------------------------------------------------------------------- */
+void BSP_LED_vSetRole(bool bPrimary)
+{
+    const uint32_t u32Primask = __get_PRIMASK();
+    __disable_irq();
+
+    if (bPrimary != g_bBspLedPrimaryMap)
+    {
+#ifdef ENABLE_LEDS
+        const uint32_t u32Odr = GPIOB->ODR;
+        const bool     bPb4   = (u32Odr & GPIO_PIN_4) != 0U;
+        const bool     bPb8   = (u32Odr & GPIO_PIN_8) != 0U;
+        GPIOB->BSRR = (bPb8 ? GPIO_PIN_4 : ((uint32_t)GPIO_PIN_4 << 16))
+                    | (bPb4 ? GPIO_PIN_8 : ((uint32_t)GPIO_PIN_8 << 16));
+#endif
+        g_bBspLedPrimaryMap = bPrimary;
+    }
+
+    __set_PRIMASK(u32Primask);
+}
+
 void HAL_GPIO_vInit(void)
 {
     /* Port clocks first: every pin write below goes through BSRR (the output
@@ -48,8 +80,10 @@ void HAL_GPIO_vInit(void)
      * start (SystemClock_Config, which main() calls right after this function)
      * shows two solid LEDs rather than looking dead. Behind the bootloader an
      * LSE failure hangs before the application runs at all. The third LED
-     * (PB4: blue on a secondary, yellow on a primary) is driven OFF here and
-     * is not part of the boot indicator - see LED_AUX in hal_bsp.h. */
+     * (LED_AUX: blue on a secondary, yellow on a primary) is driven OFF here
+     * and is not part of the boot indicator. The role is not known yet, so
+     * green and LED_AUX use the SECONDARY pin map until init.c latches the
+     * role with BSP_LED_vSetRole() - see LED in hal_bsp.h. */
     BSP_LED_Init(LED_RED);
     BSP_LED_Init(LED_GREEN);
     BSP_LED_Init(LED_AUX);
