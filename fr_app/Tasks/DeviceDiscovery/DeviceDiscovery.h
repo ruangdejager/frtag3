@@ -319,7 +319,7 @@ _Static_assert(FRKERNEL_WAKE_WINDOW_MS <= APP_WAKEUP_BUFFER_MS,
 #define DEVICE_DISCOVERY_DRIVER_bConnectLogger()             FARMRANGER_bDeviceOn()
 #define DEVICE_DISCOVERY_DRIVER_vDisconnectLogger()          FARMRANGER_vDeviceOff()
 #define DEVICE_DISCOVERY_DRIVER_u64RequestTS()               FARMRANGER_u64RequestTimestamp()
-#define DEVICE_DISCOVERY_DRIVER_bRequestSettings(pi, pm, pg) FARMRANGER_bRequestSettings((pi), (pm), (pg))
+#define DEVICE_DISCOVERY_DRIVER_bRequestSettings(pi, pm, pg, pl) FARMRANGER_bRequestSettings((pi), (pm), (pg), (pl))
 /* AT+LOG (CSV) removed — primary speaks AT+BLOG only now.
  * Binary upload (AT+BLOG): same campaign, about half the bytes, CRC-checked -
  * and on the fr9 side it is what gets POSTed to the server, rather than only

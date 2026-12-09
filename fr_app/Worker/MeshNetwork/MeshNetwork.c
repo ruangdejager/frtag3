@@ -28,6 +28,7 @@
 #include "dbg_log.h"
 #include "DeviceDiscovery.h"
 #include "hal_rtc.h"
+#include "hal_system.h"  /* system LED setting */
 #include "Battery.h"
 #include "flashLog.h"
 
@@ -861,6 +862,10 @@ static bool MESHNETWORK_bEncodeDAck(const MeshPktDAck_t *ptAck,
  * of its own, which frtag2 ignores - see DiscoveryMode_e for the split. */
 #define MESH_TIMESYNC_FLAG_BASIC_MODE    0x02U
 #define MESH_TIMESYNC_FLAG_LORAWAN_MODE  0x04U
+/* bit3 = LEDs OFF (fr9 code 61). Inverted so the bit's absence - a frtag2
+ * primary, or a frtag3 primary from before 2026-12-09 - reads as "LEDs on",
+ * which is what every tag did before the setting existed. frtag2 ignores it. */
+#define MESH_TIMESYNC_FLAG_LEDS_OFF      0x08U
 #define MESH_TIMESYNC_LEN                11U
 
 static bool MESHNETWORK_bEncodeTimeSync(const MeshPktTimeSync_t *ptTS,
@@ -876,6 +881,7 @@ static bool MESHNETWORK_bEncodeTimeSync(const MeshPktTimeSync_t *ptTS,
     uint8_t u8Flags = 0U;
     if (ptTS->bGpsEnabled)                       u8Flags |= MESH_TIMESYNC_FLAG_GPS_ENABLED;
     if (ptTS->eMode == DISCOVERY_MODE_LORAWAN)   u8Flags |= MESH_TIMESYNC_FLAG_LORAWAN_MODE;
+    if (!ptTS->bLedsEnabled)                     u8Flags |= MESH_TIMESYNC_FLAG_LEDS_OFF;
     pBuf[10] = u8Flags;
     *pu32Written = MESH_TIMESYNC_LEN;
     return true;
@@ -1866,9 +1872,11 @@ static void MESHNETWORK_vHandleTimeSync(const uint8_t *pBuf,
      * matching the behaviour of nodes that never had this feature. */
     DiscoveryMode_e eMode       = DISCOVERY_MODE_ADVANCED;
     bool            bGpsEnabled = true;
+    bool            bLedsEnabled = true;
     if (u32Len >= MESH_TIMESYNC_LEN)
     {
         uint8_t u8Flags = pBuf[10];
+        bLedsEnabled = (u8Flags & MESH_TIMESYNC_FLAG_LEDS_OFF) ? false : true;
         eMode       = (u8Flags & MESH_TIMESYNC_FLAG_LORAWAN_MODE) ? DISCOVERY_MODE_LORAWAN : DISCOVERY_MODE_ADVANCED;
         bGpsEnabled = (u8Flags & MESH_TIMESYNC_FLAG_GPS_ENABLED)  ? true                   : false;
         /* A frtag2 primary in basic mode: frtag3 has no basic, so it runs
@@ -1884,10 +1892,10 @@ static void MESHNETWORK_vHandleTimeSync(const uint8_t *pBuf,
      * deafness problem) from "a copy arrived and the dedupe below dropped it"
      * (working as intended). The dedupe means the interesting lines are the
      * ones with no "TimeSync applied" after them. */
-    DBG_LOG("MeshNetwork: TimeSync rx utc=%u interval=%u fwVer=%lu mode=%s gps=%u rssi=%d\r\n",
+    DBG_LOG("MeshNetwork: TimeSync rx utc=%u interval=%u fwVer=%lu mode=%s gps=%u leds=%u rssi=%d\r\n",
             u32Utc, tInterval, (unsigned long)u32StagedVer,
             (eMode == DISCOVERY_MODE_LORAWAN) ? "lorawan" : "advanced",
-            (unsigned)bGpsEnabled, (int)s16Rssi);
+            (unsigned)bGpsEnabled, (unsigned)bLedsEnabled, (int)s16Rssi);
 
     uint32_t u32LogValue;
     FLASHLOG_vEncodeRXLogValue(&u32LogValue, 0, s16Rssi, 0);
@@ -1975,12 +1983,13 @@ static void MESHNETWORK_vHandleTimeSync(const uint8_t *pBuf,
         bool bIntervalApplied = MESHNETWORK_bApplyRemoteWakeupInterval(tInterval);
         bool bModeApplied     = MESHNETWORK_bApplyRemoteDiscoveryMode(eMode);
         MESHNETWORK_vSetGpsEnabled(bGpsEnabled);
+        MESHNETWORK_vSetLedsEnabled(bLedsEnabled);
         bTimeSyncAcceptedThisWake = true;
-        DBG_LOG("MeshNetwork: TimeSync applied: %u interval=%u%s mode=%s%s gps=%u\r\n",
+        DBG_LOG("MeshNetwork: TimeSync applied: %u interval=%u%s mode=%s%s gps=%u leds=%u\r\n",
                 u32Utc, tInterval, bIntervalApplied ? "" : " (locked, kept)",
                 (eMode == DISCOVERY_MODE_LORAWAN) ? "lorawan" : "advanced",
                 bModeApplied ? "" : " (locked, kept)",
-                (unsigned)bGpsEnabled);
+                (unsigned)bGpsEnabled, (unsigned)bLedsEnabled);
 
         /* Auto-arming firmware acceptance used to live here. It is now done
          * above, before the once-per-wake gate, so the OTHER primary's
@@ -2304,7 +2313,8 @@ void MESHNETWORK_vSendTimeSync(uint32_t u32UtcTimestamp,
                                WakeupInterval tWakeupInterval,
                                uint32_t u32StagedFwVersion,
                                DiscoveryMode_e eMode,
-                               bool bGpsEnabled)
+                               bool bGpsEnabled,
+                               bool bLedsEnabled)
 {
     MeshPktTimeSync_t tTs = {
         .u32UtcTimestamp     = u32UtcTimestamp,
@@ -2312,6 +2322,7 @@ void MESHNETWORK_vSendTimeSync(uint32_t u32UtcTimestamp,
         .u32StagedFwVersion  = u32StagedFwVersion,
         .eMode               = eMode,
         .bGpsEnabled         = bGpsEnabled,
+        .bLedsEnabled        = bLedsEnabled,
     };
     uint8_t u8Buf[16];
     size_t  u32Len = 0;
@@ -2347,10 +2358,10 @@ void MESHNETWORK_vSendTimeSync(uint32_t u32UtcTimestamp,
                 u32UtcTimestamp);
         return;
     }
-    DBG_LOG("MeshNetwork: TimeSync sent %u interval=%u fwVer=%lu mode=%s gps=%u\r\n",
+    DBG_LOG("MeshNetwork: TimeSync sent %u interval=%u fwVer=%lu mode=%s gps=%u leds=%u\r\n",
         u32UtcTimestamp, tWakeupInterval, (unsigned long)u32StagedFwVersion,
         (eMode == DISCOVERY_MODE_LORAWAN) ? "lorawan" : "advanced",
-        (unsigned)bGpsEnabled);
+        (unsigned)bGpsEnabled, (unsigned)bLedsEnabled);
 }
 
 /* Snapshot the node role under the mutex (parser task uses this instead of
@@ -2795,6 +2806,17 @@ bool MESHNETWORK_bApplyRemoteDiscoveryMode(DiscoveryMode_e eMode)
 
 void MESHNETWORK_vSetGpsEnabled(bool bEnabled) { bCurrentGpsEnabled = bEnabled; }
 bool MESHNETWORK_bGetGpsEnabled(void)          { return bCurrentGpsEnabled; }
+
+/* The LED setting lives in the HAL, which owns the LEDs (and has to read it
+ * from the idle hook); this is only the system-settings face of it, next to
+ * the GPS flag it travels with. Logged on a change only. */
+void MESHNETWORK_vSetLedsEnabled(bool bEnabled)
+{
+    if (bEnabled == HAL_SYSTEM_bIndicatorLedsEnabled()) return;
+    HAL_SYSTEM_vSetIndicatorLedsEnabled(bEnabled);
+    DBG_LOG("MeshNetwork: LEDs %s by system setting\r\n", bEnabled ? "enabled" : "disabled");
+}
+bool MESHNETWORK_bGetLedsEnabled(void)         { return HAL_SYSTEM_bIndicatorLedsEnabled(); }
 
 uint32_t MESHNETWORK_u32GetLastBeaconHeardTick(void)    { return tLastBeaconHeardTick;       }
 uint32_t MESHNETWORK_u32GetLastDiscoveryPktTick(void)   { return u32LastDiscoveryPktTick;    }

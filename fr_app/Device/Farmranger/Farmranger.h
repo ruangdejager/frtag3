@@ -46,13 +46,15 @@ void     FARMRANGER_vDeviceOff(void);
 uint64_t FARMRANGER_u64RequestTimestamp(void);
 /* Fetch the primary's per-system settings from the logger in one AT round
  * trip: wake interval (min), discovery mode (false=advanced, true=LoRaWAN; basic reads as advanced),
- * GPS enable (false=disabled/battery-save, true=normal). Returns true on
+ * GPS enable (false=disabled/battery-save, true=normal), LED setting
+ * (false=routine indicator LEDs dark, true=normal). Returns true on
  * a fully-parsed response; on false the caller keeps its previous
  * defaults. Wire format is documented in FARMRANGER_bRequestSettings's
  * definition and the fr9-side FRTAG_vSetReqHandler. */
 bool     FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
                                      bool    *pbLoRaWanMode,
-                                     bool    *pbGpsEnabled);
+                                     bool    *pbGpsEnabled,
+                                     bool    *pbLedsEnabled);
 /* AT+LOG (CSV) upload removed — primary speaks AT+BLOG only now. */
 
 /* ---- Binary discovery upload (AT+BLOG) ----------------------------------

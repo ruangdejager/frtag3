@@ -679,6 +679,11 @@ typedef struct {
                                         * turns every GPS_vRequestFix() into
                                         * a no-op (cached last-known fix
                                         * keeps aging). */
+    bool         bLedsEnabled;        /* system-wide LED setting (fr9 code
+                                        * 60/61 in middayZoneLevels.minWindow).
+                                        * Aired inverted, as flag bit3 = LEDs
+                                        * off, so an older primary that never
+                                        * sets it reads as "on". */
 } MeshPktTimeSync_t;
 
 /* ---- Forward ring ---- */
@@ -768,7 +773,8 @@ void MESHNETWORK_vSendTimeSync(uint32_t u32UtcTimestamp,
                                WakeupInterval tWakeupInterval,
                                uint32_t u32StagedFwVersion,
                                DiscoveryMode_e eMode,
-                               bool bGpsEnabled);
+                               bool bGpsEnabled,
+                               bool bLedsEnabled);
 
 /* Discovery-mode + GPS-enable state. Set by the primary from the fr9's
  * AT+SETREQ response and by every secondary from the last received
@@ -800,6 +806,11 @@ bool MESHNETWORK_bApplyRemoteWakeupInterval(WakeupInterval tNewInterval);
 bool MESHNETWORK_bApplyRemoteDiscoveryMode(DiscoveryMode_e eMode);
 void            MESHNETWORK_vSetGpsEnabled(bool bEnabled);
 bool            MESHNETWORK_bGetGpsEnabled(void);
+/* System LED setting, set like the GPS flag (AT+SETREQ on a primary, TimeSync
+ * on a secondary) and forwarded to HAL_SYSTEM_vSetIndicatorLedsEnabled, which
+ * says what it covers. Not lockable; RAM only, on at every boot. */
+void            MESHNETWORK_vSetLedsEnabled(bool bEnabled);
+bool            MESHNETWORK_bGetLedsEnabled(void);
 
 /* Stop whatever dreq this node is currently beaconing (secondary campaign end —
  * the caller doesn't know the node's internal beacon dreq id). */

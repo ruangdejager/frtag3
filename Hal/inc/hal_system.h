@@ -75,4 +75,16 @@ void HAL_SYSTEM_vOnRtcTick(void);
  * every 10th STOP2 wake, which a role without a battery sampler keeps. */
 void HAL_SYSTEM_vSetMeasureIndicator(bool bActive);
 
+/* System LED setting: false keeps the routine field indications dark - the
+ * sleep indicator (1 Hz awake / 10 s asleep), its GPS companion flash and
+ * Movement's shake confirmation flash - and turns red and green off at once.
+ * Set from the fr9 (AT+SETREQ, code 60/61 in
+ * movementAlarm.middayZoneLevels.minWindow) on a primary and from the
+ * TimeSync on a secondary, through MESHNETWORK_vSetLedsEnabled(). RAM only:
+ * every boot starts with the LEDs on, so the boot indicator, the self-test
+ * codes and a unit at the production station still show, until the first
+ * TimeSync. LEDs an operator asks for (the radio test modes) are not gated. */
+void HAL_SYSTEM_vSetIndicatorLedsEnabled(bool bEnabled);
+bool HAL_SYSTEM_bIndicatorLedsEnabled(void);
+
 #endif /* INC_HAL_SYSTEM_H_ */

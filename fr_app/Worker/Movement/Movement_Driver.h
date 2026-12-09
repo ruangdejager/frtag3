@@ -31,6 +31,10 @@
  * awake would never see step confirmation. */
 static inline void MOVE_DRIVER_vLedOn(void)
 {
+    /* Dark while the system LED setting is off (fr9 code 61), like the sleep
+     * indicator - see HAL_SYSTEM_vSetIndicatorLedsEnabled. */
+    if (!HAL_SYSTEM_bIndicatorLedsEnabled())
+        return;
     if (HAL_SYSTEM_eGetSleepIndicatorLed() == HAL_SYSTEM_SLEEP_LED_RED)
         BSP_LED_On(LED_GREEN);
     else

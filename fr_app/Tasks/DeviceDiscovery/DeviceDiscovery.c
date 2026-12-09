@@ -1069,18 +1069,20 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
                 else
                     DBG_LOG("DeviceDiscovery: Failed to get timestamp\r\n");
 
-                /* ---- Settings update (interval + discovery mode + gps) ----
-                 * Single AT+SETREQ round trip returns all three; the local
+                /* ---- Settings update (interval + discovery mode + gps + LEDs) ----
+                 * Single AT+SETREQ round trip returns all four; the local
                  * defaults (whatever was last applied — cold boot: ADVANCED
-                 * + gps on) stay in force on any parse failure. Only wake
+                 * + gps on + LEDs on) stay in force on any parse failure. Only wake
                  * intervals in the small fixed set map to enum values; other
                  * values leave the interval untouched. */
                 uint8_t u8WakeInterval = 0U;
                 bool    bLoRaWanMode  = false;
                 bool    bGpsEnabled   = true;
+                bool    bLedsEnabled  = true;
                 if (DEVICE_DISCOVERY_DRIVER_bRequestSettings(&u8WakeInterval,
                                                             &bLoRaWanMode,
-                                                            &bGpsEnabled))
+                                                            &bGpsEnabled,
+                                                            &bLedsEnabled))
                 {
                     /* A kernel lock (MESHNETWORK_vLock*) keeps the local
                      * value: the _bApplyRemote* calls refuse while locked. */
@@ -1095,13 +1097,14 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
                                             bLoRaWanMode ? DISCOVERY_MODE_LORAWAN
                                                          : DISCOVERY_MODE_ADVANCED);
                     MESHNETWORK_vSetGpsEnabled(bGpsEnabled);
+                    MESHNETWORK_vSetLedsEnabled(bLedsEnabled);
 
-                    DBG_LOG("DeviceDiscovery: settings applied - interval=%u min%s, mode=%s%s, gps=%u\r\n",
+                    DBG_LOG("DeviceDiscovery: settings applied - interval=%u min%s, mode=%s%s, gps=%u, leds=%u\r\n",
                             (unsigned)u8WakeInterval,
                             bIntervalApplied ? "" : " (locked, kept)",
                             bLoRaWanMode ? "lorawan" : "advanced",
                             bModeApplied ? "" : " (locked, kept)",
-                            (unsigned)bGpsEnabled);
+                            (unsigned)bGpsEnabled, (unsigned)bLedsEnabled);
                 }
                 else
                 {
@@ -1829,7 +1832,8 @@ static void DEVICE_DISCOVERY_vSendTS(void)
     MESHNETWORK_vSendTimeSync(RTC_u64GetUTC(), MESHNETWORK_tGetWakeupInterval(),
                                u32StagedVer,
                                MESHNETWORK_eGetDiscoveryMode(),
-                               MESHNETWORK_bGetGpsEnabled());
+                               MESHNETWORK_bGetGpsEnabled(),
+                               MESHNETWORK_bGetLedsEnabled());
 }
 
 /* --------------------------------------------------------------------------

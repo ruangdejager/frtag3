@@ -67,8 +67,17 @@ static volatile bool bMeasureActive = false;
  * dependency. See HAL_SYSTEM_vSetGpsActive(). */
 static volatile bool bGpsActive = false;
 
+/* System LED setting (fr9 code in movementAlarm.middayZoneLevels.minWindow,
+ * carried to every tag in AT+SETREQ and TimeSync - see
+ * HAL_SYSTEM_vSetIndicatorLedsEnabled). While false the sleep indicator, its
+ * GPS companion flash and the shake confirmation flash stay dark. On at every
+ * boot, until the system says otherwise. */
+static volatile bool bIndicatorLedsEnabled = true;
+
 static void HAL_SYSTEM_vSleepLedOn(void)
 {
+    if (!bIndicatorLedsEnabled) return;
+
     if (eSleepLed == HAL_SYSTEM_SLEEP_LED_RED)
     {
         BSP_LED_On(LED_RED);
@@ -132,14 +141,35 @@ void HAL_SYSTEM_vSetSleepIndicatorLed(HalSystemSleepLed_e eLed)
     if (eSleepLed == HAL_SYSTEM_SLEEP_LED_RED)
     {
         BSP_LED_Off(LED_RED);
-        BSP_LED_On(LED_GREEN);
+        if (bIndicatorLedsEnabled) BSP_LED_On(LED_GREEN);
     }
     else
     {
         BSP_LED_Off(LED_GREEN);
-        BSP_LED_On(LED_RED);
+        if (bIndicatorLedsEnabled) BSP_LED_On(LED_RED);
     }
     eSleepLed = eLed;
+}
+
+void HAL_SYSTEM_vSetIndicatorLedsEnabled(bool bEnabled)
+{
+    if (bEnabled == bIndicatorLedsEnabled) return;
+
+    bIndicatorLedsEnabled = bEnabled;
+
+    /* Going dark: the indicator or its companion may be mid-flash, and with
+     * the setting off nothing would turn it off again. LED_AUX is left alone:
+     * only the radio test modes drive it, and they own it while they run. */
+    if (!bEnabled)
+    {
+        BSP_LED_Off(LED_RED);
+        BSP_LED_Off(LED_GREEN);
+    }
+}
+
+bool HAL_SYSTEM_bIndicatorLedsEnabled(void)
+{
+    return bIndicatorLedsEnabled;
 }
 
 HalSystemSleepLed_e HAL_SYSTEM_eGetSleepIndicatorLed(void)

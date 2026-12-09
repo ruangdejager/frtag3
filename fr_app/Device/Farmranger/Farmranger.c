@@ -484,11 +484,14 @@ uint64_t FARMRANGER_u64RequestTimestamp(void)
  * wake, in one AT round trip. Response wire format on the fr9 side (see
  * FRTAG_vSetReqHandler in fr9_application/fr_app/src/frtag.c):
  *
- *     "<interval_min>,<basic_mode>,<gps_enabled>[,<lorawan_mode>]\r\n"
+ *     "<interval_min>,<basic_mode>,<gps_enabled>[,<lorawan_mode>[,<leds>]]\r\n"
  *
  * every flag 0 or 1. The 4th field arrived with the basic/LoRaWAN split
  * (fr9 codes 64/65, see DiscoveryMode_e); frtag2 stops parsing after the 3rd
  * so it never sees it, and an fr9 too old to send it reads as "not LoRaWAN".
+ * The 5th, the LED setting (fr9 code 60 on / 61 off in
+ * movementAlarm.middayZoneLevels.minWindow), came on 2026-12-09; an fr9 that
+ * does not send it reads as "LEDs on".
  * basic_mode is parsed but has nothing to select here - frtag3 runs basic as
  * advanced - so it is only logged. Any bogus/short response leaves the
  * outputs untouched and returns false; caller keeps its previous defaults
@@ -496,7 +499,8 @@ uint64_t FARMRANGER_u64RequestTimestamp(void)
  * -------------------------------------------------------------------------- */
 bool FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
                                  bool    *pbLoRaWanMode,
-                                 bool    *pbGpsEnabled)
+                                 bool    *pbGpsEnabled,
+                                 bool    *pbLedsEnabled)
 {
     char respBuf[32] = {0};
 
@@ -510,7 +514,7 @@ bool FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
         return false;
     }
 
-    /* Parse "<int>,<basic>,<gps>[,<lorawan>]" (line stripped of trailing
+    /* Parse "<int>,<basic>,<gps>[,<lorawan>[,<leds>]]" (line stripped of trailing
      * CRLF by the parser). The first three fields must be present and
      * numeric or we reject — safer to fall back to caller defaults than
      * partial apply. */
@@ -528,14 +532,25 @@ bool FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
     unsigned long ulGps = strtoul(p, &endptr, 10);
     if (endptr == p) return false;
 
-    /* Optional 4th field. Present means ",<digits>" and nothing after it; a
-     * mangled one rejects the whole line like any other field would. */
+    /* Optional 4th and 5th fields, each ",<digits>". Absent, each reads as
+     * the behaviour from before it existed: not LoRaWAN, LEDs on. A mangled
+     * one rejects the whole line like any other field would. Anything after
+     * the 5th is ignored, so a later fr9 can add a field without an older
+     * frtag3 throwing the whole response away - which is what a 5th field
+     * did to the parser before this one. */
     unsigned long ulLoRaWan = 0UL;
+    unsigned long ulLeds    = 1UL;
     if (*endptr == ',')
     {
         p = endptr + 1;
         ulLoRaWan = strtoul(p, &endptr, 10);
-        if (endptr == p || *endptr != '\0') return false;
+        if (endptr == p || (*endptr != '\0' && *endptr != ',')) return false;
+    }
+    if (*endptr == ',')
+    {
+        p = endptr + 1;
+        ulLeds = strtoul(p, &endptr, 10);
+        if (endptr == p || (*endptr != '\0' && *endptr != ',')) return false;
     }
 
     if ((ulMode != 0UL) && (ulLoRaWan == 0UL))
@@ -544,6 +559,7 @@ bool FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
     if (pu8Interval)  *pu8Interval  = (uint8_t)ulInterval;
     if (pbLoRaWanMode) *pbLoRaWanMode = (ulLoRaWan != 0UL);
     if (pbGpsEnabled) *pbGpsEnabled = (ulGps  != 0UL);
+    if (pbLedsEnabled) *pbLedsEnabled = (ulLeds != 0UL);
     return true;
 }
 
