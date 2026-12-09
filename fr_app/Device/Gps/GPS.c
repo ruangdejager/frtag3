@@ -20,6 +20,7 @@
 #include "MeshNetwork.h"      /* MESHNETWORK_bGetGpsEnabled() */
 
 #include <limits.h>
+#include <stdio.h>            /* snprintf: session summary */
 
 /* ---- Task parameters ---- */
 #define GPS_RX_TASK_PRIORITY      osPriorityNormal
@@ -513,7 +514,9 @@ static void GPS_vMaybeSyncRtc(uint32_t u32GpsUnixTime)
     if ((uint64_t)i64Delta > (uint64_t)GPS_RTC_SYNC_MIN_ERROR_S)
     {
         RTC_vSetUTC((uint64_t)u32GpsUnixTime);
-        DBG("gps: RTC synced from GPS (delta=%lds)\r\n", (long)i64Delta);
+        /* Into the flash log too: on a unit tested away from the bench (the
+         * boot fix outdoors) this line is the record that the time was set. */
+        DBG_LOG("gps: RTC synced from GPS (delta=%lds)\r\n", (long)i64Delta);
     }
     else
     {
@@ -955,6 +958,14 @@ void GNSS_vOnSolution(void)
         GnssSession.bHasStableFixNow = false;
     }
 
+    /* Session peaks for the summary line. */
+    if (GnssSol.Sv.u8SvTracking > GnssSession.u8SvTrackingMax)
+        GnssSession.u8SvTrackingMax = GnssSol.Sv.u8SvTracking;
+    if (GnssSol.Sv.u8SvInView > GnssSession.u8SvInViewMax)
+        GnssSession.u8SvInViewMax = GnssSol.Sv.u8SvInView;
+    if (GnssSol.Sv.u8SnrAvgDbHz > GnssSession.u8SnrAvgMaxDbHz)
+        GnssSession.u8SnrAvgMaxDbHz = GnssSol.Sv.u8SnrAvgDbHz;
+
     GnssSession.Fix = GnssSol.bStatusValid ? GNSS_SESSION_FIX_OK
                     : (GnssSession.u16TtffTmr < GnssSession.u16TtffTimeout)
                         ? GNSS_SESSION_FIX_BUSY : GNSS_SESSION_FIX_ERROR;
@@ -1186,7 +1197,8 @@ static void GPS_vDispatcherTask(void *parameters)
         osThreadFlagsClear(GPS_DISP_FIX_OK_BIT | GPS_DISP_FIX_TIMEOUT_BIT | GPS_DISP_SHUTDOWN_BIT);
 
         /* ---- Acquiring: poll until terminal event or power loss ---- */
-        gps_result_e eResult = GPS_RESULT_FIX_TIMEOUT;
+        gps_result_e eResult    = GPS_RESULT_FIX_TIMEOUT;
+        bool         bCancelled = false;
 
         for (;;)
         {
@@ -1204,7 +1216,8 @@ static void GPS_vDispatcherTask(void *parameters)
                 {
                     /* GPS_vShutdown already powered things off; just fan out
                      * a TIMEOUT result so any blocked waiter is released. */
-                    eResult = GPS_RESULT_FIX_TIMEOUT;
+                    eResult    = GPS_RESULT_FIX_TIMEOUT;
+                    bCancelled = true;
                 }
                 break;
             }
@@ -1262,6 +1275,31 @@ static void GPS_vDispatcherTask(void *parameters)
 
         /* ---- Terminal: fan out result and decide power state ---- */
         osMutexAcquire(xGpsLock, osWaitForever);
+
+        /* One summary line per session, whatever ended it, in a fixed
+         * key=value form: the production station parses it after the boot
+         * fix (provision_tag.ps1) to record the TTFF and signal levels as the
+         * unit's antenna figure, and in the field it is the one line that
+         * says how a session went. ttff is the time to the first stable fix,
+         * "none" without one; t is how long the session ran; sv is the peak
+         * of satellites tracked / in view; snr the peak epoch-average C/N0 of
+         * the tracked satellites in dB-Hz. */
+        {
+            const char *pcResult = bCancelled                          ? "cancelled"
+                                 : (eResult == GPS_RESULT_FIX_OK)      ? "fix"
+                                 : (eResult == GPS_RESULT_NO_POWER)    ? "nopower"
+                                 :                                       "timeout";
+            char acTtff[8];
+            if (GnssSession.u16TimeToFirstFix != 0U)
+                (void)snprintf(acTtff, sizeof(acTtff), "%u", (unsigned)GnssSession.u16TimeToFirstFix);
+            else
+                (void)snprintf(acTtff, sizeof(acTtff), "none");
+            DBG_LOG("gps: SESSION result=%s ttff=%s t=%u sv=%u/%u snr=%u\r\n",
+                    pcResult, acTtff,
+                    (unsigned)(uint16_t)((uint32_t)RTC_u64GetTicks() - GnssSession.u32StartTime),
+                    (unsigned)GnssSession.u8SvTrackingMax, (unsigned)GnssSession.u8SvInViewMax,
+                    (unsigned)GnssSession.u8SnrAvgMaxDbHz);
+        }
 
         if (eResult == GPS_RESULT_NO_POWER)
         {

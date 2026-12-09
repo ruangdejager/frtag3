@@ -22,10 +22,13 @@
 #      the radio id (same formula as LORARADIO_u32GetUniqueId) and checks the
 #      unit database: a radio id or serial already owned by another chip stops
 #      the run. A chip seen before keeps its serial.
-#   3. With an Otii, secondary only: boots the board and waits for it to put
-#      itself into production sleep (a unit not yet in service always does,
-#      APP_BOOT_WINDOW_MS after boot), then measures the SLEEP CURRENT - the
-#      first pass, before anything was switched on.
+#   3. Secondary only: boots the board and lets its boot GPS fix run (up to
+#      5 min), then records the tag's session summary - TTFF, peak satellites
+#      and peak C/N0 - as the unit's antenna figure (GPS_* columns; recorded,
+#      not judged). With an Otii it then waits for the tag to put itself into
+#      production sleep (a unit not yet in service always does, once the boot
+#      fix has ended) and measures the SLEEP CURRENT - the first pass, before
+#      the test switched anything on.
 #   4. Resets the board and opens a kernel session on the debug UART inside the
 #      boot window, then runs the production test (kernel 'u'): live flash,
 #      accelerometer, GPS and radio checks, battery and solar readings, then
@@ -43,8 +46,9 @@
 #      and measures the SLEEP CURRENT again - the final pass, which proves that
 #      everything the test switched on was switched off again.
 #   7. Resets once more and verifies the OTP record over SWD, independently of
-#      what the firmware said. A secondary goes straight back to production
-#      sleep after that reset.
+#      what the firmware said. After that reset a secondary runs its boot GPS
+#      fix again and then goes back to production sleep by itself (it is not
+#      in service); with an Otii the board is switched off long before that.
 #   7b. A unit that passed everything gets its label printed on the Brother
 #      PT-P750W (print_label.ps1, see "Labels" below).
 #   8. Switches the Otii off, appends one row to the production test log and
@@ -188,6 +192,7 @@ $ID_FORMAT         = 1            # IDENTITY_FORMAT
 $LORA_ID_CRC8_POLY = 0x07         # LORA_ID_CRC8_POLY, LoraRadio_Config.h
 $LORA_ID_HI_SUBST  = 0xFF00       # LORA_ID_HI_ZERO_SUBST
 $BOOT_WINDOW_S     = 30           # APP_BOOT_WINDOW_MS, DeviceDiscovery.h
+$BOOT_GPS_TIMEOUT_S = 300         # DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S, DeviceDiscovery.h
 $SN_HW_VERSION     = 3            # IDENTITY_SERIAL_HW_VERSION, Identity_Config.h
 $SN_FAMILY_MASK    = 0xFF000000L  # version + revision digits
 $SN_UNIT_MASK      = 0x00FFFFFFL  # IDENTITY_SERIAL_UNIT_MASK
@@ -224,7 +229,7 @@ $script:ChipSerial = $null
 # Test-log columns, in order. Also the field list of a unit's run report.
 $LogColumns = 'Timestamp', 'Result', 'Serial', 'SerialOnTag', 'RadioId', 'Uid', 'DevEui', 'RunNumber', 'RoleWanted', 'Role',
               'Fw', 'Bl', 'Flashed', 'PT_flash', 'PT_flashdetail', 'PT_acc', 'PT_gps', 'PT_radio', 'PT_nf',
-              'PT_bat', 'PT_sol', 'Otii', 'SupplyV', 'SleepStart_uA', 'SleepStartMax_uA', 'AllOn_mA',
+              'PT_bat', 'PT_sol', 'GPS_result', 'GPS_ttff_s', 'GPS_t_s', 'GPS_sv', 'GPS_snr', 'Otii', 'SupplyV', 'SleepStart_uA', 'SleepStartMax_uA', 'AllOn_mA',
               'AllOnMax_mA', 'SleepEnd_uA', 'SleepEndMax_uA', 'Label', 'Failures', 'Notes', 'Station', 'Operator', 'RunLog'
 
 if (-not (Test-Path $RunLogDir)) { New-Item -ItemType Directory -Path $RunLogDir | Out-Null }
@@ -940,15 +945,43 @@ try {
     $script:Port = Open-Uart (Find-ComPort)
     Log "Debug UART on $($script:Port.PortName)"
 
-    # -- 3. First-pass sleep current (secondary, Otii) --
-    if ($Role -eq 'secondary' -and $script:Otii) {
+    # -- 3. Boot GPS fix (secondary), then first-pass sleep current (Otii) --
+    # Every secondary boot runs a GNSS session before the tag enters its mode
+    # (DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S). The station lets it run - no
+    # kernel session, which would cancel it - and records the tag's one-line
+    # summary: the TTFF, the peak satellites tracked / in view and the peak
+    # C/N0 are this unit's antenna figure. They are recorded, not judged: there
+    # is no limit until golden units under the station's own sky have set one,
+    # so a session without a fix is a note, not a failure.
+    if ($Role -eq 'secondary') {
         Reset-Target
         Wait-Boot
-        Log "Waiting for the tag to enter production sleep (boot window $BOOT_WINDOW_S s) ..."
-        if (Wait-Line 'ProductionSleep' ($BOOT_WINDOW_S + 15)) {
-            Measure-Sleep 'SleepStart'
+        Log "Boot GPS fix: waiting up to $BOOT_GPS_TIMEOUT_S s for the tag's GNSS session ..."
+        $g = Wait-Line 'gps: SESSION |boot GPS fix skipped' ($BOOT_GPS_TIMEOUT_S + 30)
+        if (-not $g) {
+            Add-Note 'no boot GPS session summary from the tag - firmware without the boot fix?'
+        } elseif ($g -match 'boot GPS fix skipped') {
+            Add-Note 'tag skipped its boot GPS fix (power class not NORMAL - supply too low?)'
+        } elseif ($g -match 'result=(\S+) ttff=(\S+) t=(\d+) sv=(\d+)/(\d+) snr=(\d+)') {
+            $R.GPS_result = $Matches[1]
+            $R.GPS_ttff_s = $(if ($Matches[2] -eq 'none') { '' } else { $Matches[2] })
+            $R.GPS_t_s    = $Matches[3]
+            $R.GPS_sv     = '{0}/{1}' -f $Matches[4], $Matches[5]
+            $R.GPS_snr    = $Matches[6]
+            $summary = 'sv {0} tracked / {1} in view, peak C/N0 {2} dB-Hz' -f $Matches[4], $Matches[5], $Matches[6]
+            if ($Matches[1] -eq 'fix') { Log ("GPS fix in {0} s, {1}" -f $Matches[2], $summary) 'Green' }
+            else { Add-Note ("no GPS fix in the boot session ({0} after {1} s), {2}" -f $Matches[1], $Matches[3], $summary) }
         } else {
-            Add-Note 'tag did not go to production sleep by itself - it is marked in service; first-pass sleep current skipped'
+            Add-Note "unrecognised GPS session line: $g"
+        }
+
+        if ($script:Otii) {
+            Log 'Waiting for the tag to enter production sleep ...'
+            if (Wait-Line 'ProductionSleep' 15) {
+                Measure-Sleep 'SleepStart'
+            } else {
+                Add-Note 'tag did not go to production sleep by itself - it is marked in service; first-pass sleep current skipped'
+            }
         }
     }
 

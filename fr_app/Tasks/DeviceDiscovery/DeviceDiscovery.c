@@ -83,6 +83,15 @@ static uint32_t u32BootTick       = 0U;
 static bool     bBootWindowDone   = false;
 static bool     bBootWindowLocked = false;
 
+/* Boot GPS fix (DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S): set once the schedule
+ * task has dealt with it - requested, skipped (primary, low power, or a
+ * kernel session got there first) - so it is decided exactly once per boot.
+ * bBootFixActive is true while the requested session runs; the boot window
+ * cannot end, and no scheduled work starts, until it clears. Both are only
+ * touched by the schedule task. */
+static bool     bBootFixDecided   = false;
+static bool     bBootFixActive    = false;
+
 /* True from the moment the AppTask picks up an event until it is back
  * waiting for the next one. The wake-schedule task will not start a LoRaWAN
  * report while this is set: the AppTask is the one that would run it, and
@@ -1391,7 +1400,49 @@ static void DEVICE_DISCOVERY_vCheckWakeupScheduleTask(void *pvParameters)
                 u64LastFiredSlot = u64Slot;
             if (bGpsSlotValid && (u32IntervalS > DEVICE_DISCOVERY_GPS_PRETRIGGER_S))
                 u64LastGpsSlot = (u64Utc + DEVICE_DISCOVERY_GPS_PRETRIGGER_S) / (uint64_t)u32IntervalS;
+            /* A session that opens before the boot fix was requested (a
+             * station talking in the first second) means the operator owns
+             * this boot: no boot fix after it. One that opens later has
+             * already cancelled the running fix (vRunKernelSession). */
+            bBootFixDecided = true;
             continue;
+        }
+
+        /* ---- Boot GPS fix (secondary) ----
+         * Requested on the first heartbeat, held until its session ends; see
+         * DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S. Only from PRODUCTION_READY, the
+         * state every boot starts in. bForce: the RTC is at 1970 after a reset,
+         * so this fix runs even when routine GPS is disabled by the fr9 setting,
+         * the same as the production-sleep exit fix. A power class below
+         * NORMAL would make GPS_vRequestFix refuse, so skip it with a log
+         * line instead and go straight on to the mode. */
+        if (!bBootFixDecided)
+        {
+            bBootFixDecided = true;
+            if ((eDeviceRole == DEVICE_ROLE_SECONDARY) &&
+                (eProductionState == PRODUCTION_READY))
+            {
+                if (POWER_tGetState() & POWER_CLASS_NORMAL)
+                {
+                    DBG_LOG("DeviceDiscovery: boot GPS fix (%u s timeout) before entering %s\r\n",
+                            (unsigned)DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S,
+                            SETTINGS_bGetBool(inService) ? "service" : "production sleep");
+                    GPS_vRequestFix(true, DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S, true);
+                    bBootFixActive = true;
+                }
+                else
+                {
+                    DBG_LOG("DeviceDiscovery: boot GPS fix skipped - power class not NORMAL\r\n");
+                }
+            }
+        }
+
+        /* GPS_vRequestFix flips the GPS to ACQUIRING synchronously, so this
+         * reads true from the request on, until the session has powered off. */
+        if (bBootFixActive && !GPS_bIsActive())
+        {
+            bBootFixActive = false;
+            DBG_LOG("DeviceDiscovery: boot GPS fix done\r\n");
         }
 
         /* ---- Boot window end ----
@@ -1403,25 +1454,53 @@ static void DEVICE_DISCOVERY_vCheckWakeupScheduleTask(void *pvParameters)
          * A secondary that is not in service goes back to production sleep
          * here. That is what makes a freshly programmed unit come up asleep -
          * inService defaults to false - and what keeps a unit in its box asleep
-         * through a reset or brown-out after it was put to sleep with 'P'. */
-        if (!bBootWindowDone &&
+         * through a reset or brown-out after it was put to sleep with 'P'.
+         *
+         * The window also stays open while the boot GPS fix runs, so the mode
+         * (production sleep or the schedule) starts only after that session. */
+        if (!bBootWindowDone && !bBootFixActive &&
             ((osKernelGetTickCount() - u32BootTick) >= APP_BOOT_WINDOW_MS))
         {
             bBootWindowDone = true;
+
+            bool bToSleep = (eDeviceRole == DEVICE_ROLE_SECONDARY) &&
+                            (eProductionState == PRODUCTION_READY) &&
+                            !SETTINGS_bGetBool(inService);
+            if (bToSleep)
+            {
+                DBG_LOG("DeviceDiscovery: not in service yet - entering ProductionSleep\r\n");
+                (void)DEVICE_DISCOVERY_bEnterProductionSleep();
+            }
+
+            /* Release the boot lock only after the lines above had time to
+             * leave the debug UART. Released first, the MCU went into STOP2
+             * with them still queued and they never came out (bench,
+             * 2026-12-09: the flash log had "entering ProductionSleep", the
+             * UART did not) - and the production station waits for exactly
+             * that line before it measures the sleep current. */
             if (bBootWindowLocked)
             {
+                osDelay(100U);
                 bBootWindowLocked = false;
                 SYSTEM_vSleepLockRelease();
             }
 
-            if ((eDeviceRole == DEVICE_ROLE_SECONDARY) &&
-                (eProductionState == PRODUCTION_READY) &&
-                !SETTINGS_bGetBool(inService))
-            {
-                DBG_LOG("DeviceDiscovery: not in service yet - entering ProductionSleep\r\n");
-                (void)DEVICE_DISCOVERY_bEnterProductionSleep();
+            if (bToSleep)
                 continue;
-            }
+        }
+
+        /* ---- Boot GPS fix still running: no mode yet ----
+         * No discovery wake, LoRaWAN report or GPS pre-trigger while the boot
+         * fix runs. Slot latches move on as for a kernel session, so the slots
+         * that pass are skipped rather than fired late; when the fix sets the
+         * RTC, the jump is a big forward step, which only resyncs the latch. */
+        if (bBootFixActive)
+        {
+            if (bSlotValid)
+                u64LastFiredSlot = u64Slot;
+            if (bGpsSlotValid && (u32IntervalS > DEVICE_DISCOVERY_GPS_PRETRIGGER_S))
+                u64LastGpsSlot = (u64Utc + DEVICE_DISCOVERY_GPS_PRETRIGGER_S) / (uint64_t)u32IntervalS;
+            continue;
         }
 
         /* ---- ProductionSleep: secondary only — primary has no solar panel ---- */
@@ -1798,6 +1877,18 @@ void DEVICE_DISCOVERY_vTriggerKernelWakeup(void)
              * RTC correction after unbounded ProductionSleep. */
             GPS_vRequestFix(true, 300, true);
         }
+    }
+    else if ((eProductionState == PRODUCTION_READY) && !bBootWindowDone &&
+             !SETTINGS_bGetBool(inService))
+    {
+        /* Shake while a not-in-service unit is still booting - in practice
+         * during the boot GPS fix, which keeps the boot window open for up to
+         * DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S. Without this the unit would go
+         * into production sleep the moment the fix ends, and the shake meant
+         * to activate it would have been lost. Mark it in service now; the
+         * boot fix already running stands in for the sleep-exit fix. */
+        DEVICE_DISCOVERY_vSetInService(true);
+        DBG_LOG("DeviceDiscovery: shake during boot - in service, no production sleep\r\n");
     }
 
     /* Listen for a connect from now on, even if the AppTask is still busy

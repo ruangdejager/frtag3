@@ -29,12 +29,25 @@
  * the debug UART pins, and a sleeping unit cannot hear the first command.
  * Once a session is open the kernel holds the device on its own.
  *
- * At the end of the window a secondary that is not yet in service (settings
- * field inService) enters production sleep. 30 s covers a cold boot - the GPS
+ * At the end of the window - or, on a secondary, once the boot GPS fix below
+ * has also ended, if that is later - a secondary that is not yet in service
+ * (settings field inService) enters production sleep. 30 s covers a cold boot - the GPS
  * and flash self-tests alone take a few seconds - plus a station that starts
  * talking only once it has seen the boot banner. It costs a unit in the field
  * 30 s of being awake per reset, which is noise next to one campaign. */
 #define APP_BOOT_WINDOW_MS                  (30 * 1000)
+
+/* Boot GPS fix (secondary): every boot starts a GNSS session with this TTFF
+ * timeout, and the device enters its mode - production sleep, or the
+ * discovery schedule - only once that session has ended (fix, timeout, or
+ * cancelled by a kernel session). The RTC is not kept across a reset, so a
+ * secondary otherwise boots at 1970 and keeps the wrong time until a TimeSync
+ * or the next pre-trigger fix; the session sets it from GPS (on the fix, or
+ * from RMC time at the timeout). 300 s matches the production-sleep exit fix
+ * and covers a cold start under a clear sky with a wide margin. Costs one
+ * GNSS session per reset, about 2 mAh at worst. Added 2026-12-09 so a unit
+ * powered up outdoors, away from the bench cable, takes a fix by itself. */
+#define DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S 300U
 
 /* Secondary campaign-end (R3): once the mesh has been silent (no discovery
  * packet from any primary) for this long AND the node is not beaconing, end the

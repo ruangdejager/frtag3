@@ -125,6 +125,14 @@ typedef struct {
     bool              bHasStableFixNow;
     gnss_nmea_msg_bm_t tNmeaMsgFlagsBm;
     gnss_session_fix_t Fix;
+    /* Session peaks over every completed NMEA epoch, for the one-line session
+     * summary ("gps: SESSION ...", see GPS_vDispatcherTask): satellites
+     * tracked with signal, satellites in view, and the epoch's average C/N0
+     * of the tracked ones. With the TTFF they are the production station's
+     * antenna figure. */
+    uint8_t           u8SvTrackingMax;
+    uint8_t           u8SvInViewMax;
+    uint8_t           u8SnrAvgMaxDbHz;
 } gnss_session_t;
 
 /* ---- Result of a fix session (returned by GPS_eWaitForFix) ---- */

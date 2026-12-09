@@ -223,8 +223,12 @@ form, but reads any CRC-valid record.
 
 Production sleep is persisted: `Settings_EE.inService` is false until a secondary is woken by
 solar or a shake, and kernel `P` clears it again. Every boot holds the MCU awake for
-`APP_BOOT_WINDOW_MS` (30 s) so the station can open a UART kernel session; after that a secondary
-that is not in service enters production sleep, so a freshly programmed unit comes up asleep.
+`APP_BOOT_WINDOW_MS` (30 s) so the station can open a UART kernel session. A secondary also runs
+a boot GPS fix (`DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S`, 300 s) that sets the RTC, and the
+window stays open until it ends; a kernel session cancels it. Only then does the device enter
+its mode: a secondary that is not in service enters production sleep, so a freshly programmed
+unit comes up asleep, and an in-service unit starts its schedule. A shake during the boot fix
+marks the unit in service.
 
 ## House style
 
