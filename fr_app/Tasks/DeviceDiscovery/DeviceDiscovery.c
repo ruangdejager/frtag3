@@ -1472,6 +1472,29 @@ static void DEVICE_DISCOVERY_vCheckWakeupScheduleTask(void *pvParameters)
                 (void)DEVICE_DISCOVERY_bEnterProductionSleep();
             }
 
+            /* Put the radio to sleep. The radio task starts the chip in RX at
+             * boot, and only the tail of an AppTask pass deep-sleeps it - so a
+             * boot that went from here straight into production sleep, or on
+             * to wait for its first scheduled wake, left the radio receiving:
+             * 5.3 mA in production sleep on the first V3 RevA secondary at the
+             * production station (2026-12-09), against ~20 uA expected. Not
+             * while an AppTask pass runs (a shake or kernel pass owns the
+             * radio and sleeps it at its own tail); the kernel holding the
+             * device never gets here. Queued TX leaves first, as at the tail. */
+            if (!bAppTaskBusy)
+            {
+                const uint32_t u32DrainStart = osKernelGetTickCount();
+                while (!LORARADIO_bTxQuiet(0U) &&
+                       ((osKernelGetTickCount() - u32DrainStart) < DEVICE_DISCOVERY_TX_DRAIN_MAX_MS))
+                    osDelay(20);
+                if (!bAppTaskBusy)
+                {
+                    LORARADIO_vFlushTxQueue();
+                    LORARADIO_vEnterDeepSleep();
+                    DBG_LOG("DeviceDiscovery: boot window over - radio asleep\r\n");
+                }
+            }
+
             /* Release the boot lock only after the lines above had time to
              * leave the debug UART. Released first, the MCU went into STOP2
              * with them still queued and they never came out (bench,
