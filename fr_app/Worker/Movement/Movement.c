@@ -74,6 +74,32 @@
  * for tuning maxLevel / maxWindow against real movement on the bench or on an
  * animal with a cable. It only observes: the algorithm runs identically with
  * the stream on or off. Format in Movement.h (MOVE_vStartStream).
+ *
+ * Level LED (ENABLE_MOVE_LEVEL_LED, bench only)
+ * ----------------------------------------------
+ * The fr9's movement LED (move.c MOVE_vEvalMovementLevel, LED_YELLOW there),
+ * on green, for watching the trigger algorithm without a cable. Same rule,
+ * sample for sample:
+ *   - level at or above the zone's maxLevel, in an active day-time zone:
+ *     LED on (only while the LED setting is on - the fr9's ee_ledsActive);
+ *   - level at or above maxLevel outside an active zone: LED left as it is,
+ *     like the window counter;
+ *   - level below maxLevel: LED off.
+ * So it is lit exactly while the samples are driving the max-level window
+ * counter up. Unlike the fr9, the tag only evaluates samples in service, so
+ * out of service the LED is off.
+ *
+ * The one difference is timing. The fr9 runs this at 25 Hz in real time; the
+ * tag sleeps in STOP2 between heartbeats while the accelerometer fills its
+ * FIFO, and runs the whole second's batch through the same rule at the 1 Hz
+ * wake. The pin is written once, with the state the batch's last sample left,
+ * which is where the fr9's LED would be at that moment; it then holds for the
+ * next second (GPIO levels are retained in STOP2). The LED is therefore the
+ * fr9's LED, sampled once a second and a second late.
+ *
+ * Green is held through HAL_SYSTEM_vSetGreenHold, so the sleep indicator,
+ * the GPS companion flash and the shake-sequence flash cannot turn it off
+ * underneath.
  */
 
 #include <stdbool.h>
@@ -167,6 +193,12 @@ static volatile uint32_t u32StreamEndTick = 0U;
 static uint32_t          u32StreamSamples = 0U;
 static move_stream_ctx_t StreamCtx;
 
+#ifdef ENABLE_MOVE_LEVEL_LED
+/* Movement level LED state (see the file header), decided per sample as on
+ * the fr9 and written to the pin once per batch. */
+static bool bLevelLed = false;
+#endif
+
 /* Gravity sequence detector */
 static uint8_t u8SeqStep         = 0U;
 static uint8_t u8HoldCounter     = 0U;
@@ -193,6 +225,25 @@ static void MOVE_vTask(void *arg);
  * -------------------------------------------------------------------------- */
 void MOVE_vInit(void)
 {
+    /* movementAlarm follows THIS firmware's defaults until something sets it.
+     * Nothing on the tag writes the block and the fr9 does not send it, but
+     * the stored settings record is the whole Settings_EE: the first commit
+     * (kernel P, or the unit going into service) froze a copy of whatever the
+     * defaults were then, and a later image's new defaults never reached that
+     * unit. Seen when dayTimeActive was widened from afternoon-and-night to
+     * every zone (2026-12-10): a tag that had been in service kept counting
+     * only at night. has_movementAlarm is false in the defaults and nothing
+     * sets it, so the block is re-seeded from settings_def at every boot; a
+     * future writer that sets has_movementAlarm keeps its values. Done here,
+     * before the Movement task starts, because only this module reads the
+     * block. RAM only: the next commit stores it, which changes nothing. */
+    if (!SETTINGS_bGetBool(has_movementAlarm))
+    {
+        memcpy(SETTINGS_vpGetStructureAtOffset(ADR(movementAlarm)),
+               &SETTINGS_CONF_DEFAULT_STRUCT.movementAlarm,
+               sizeof(SETTINGS_CONF_DEFAULT_STRUCT.movementAlarm));
+    }
+
     MoveAlg.X.u8DcBufIdx = 0;
     MoveAlg.Y.u8DcBufIdx = 0;
     MoveAlg.Z.u8DcBufIdx = 0;
@@ -384,7 +435,7 @@ uint8_t MOVE_u8GetAlarmSettingNow(MoveAlarmSetting_e eSetting)
 /* --------------------------------------------------------------------------
  * MOVE_bIsAlarmActiveNow — movementAlarm.dayTimeActive bit for now.
  * Bit (4 * dayOfWeek + DTZ), Sunday = 0, MORNING = 0 .. NIGHT = 3; the default
- * 0x0CCCCCCC enables AFTERNOON and NIGHT on every day.
+ * 0x0FFFFFFF enables every zone of every day (MOVE_ALARM_TIME_OF_DAY_ACT_DEF).
  * -------------------------------------------------------------------------- */
 static bool MOVE_bIsAlarmActiveNow(void)
 {
@@ -404,6 +455,12 @@ static void MOVE_vEvalTrigger(uint8_t u8Level)
         /* Above max level but outside the active day-time zones: the fr9
          * leaves the window counter exactly where it is. */
         if (!MOVE_bIsAlarmActiveNow()) return;
+
+#ifdef ENABLE_MOVE_LEVEL_LED
+        /* move.c: LED on, while the LED setting allows (ee_ledsActive). */
+        if (HAL_SYSTEM_bIndicatorLedsEnabled())
+            bLevelLed = true;
+#endif
 
         if (u16MaxLevelWindowTmr < UINT16_MAX) u16MaxLevelWindowTmr++;
         MoveWinA.u16TmrHwm = max(MoveWinA.u16TmrHwm, u16MaxLevelWindowTmr);
@@ -437,6 +494,9 @@ static void MOVE_vEvalTrigger(uint8_t u8Level)
     }
     else
     {
+#ifdef ENABLE_MOVE_LEVEL_LED
+        bLevelLed = false;   /* move.c: LED off below maxLevel, unconditionally */
+#endif
         if (u16MaxLevelWindowTmr) u16MaxLevelWindowTmr--;
     }
 }
@@ -685,7 +745,6 @@ static void MOVE_vEvalMovementLevel(void)
 {
     uint8_t u8Level;
     bool    bInService = SETTINGS_bGetBool(inService);
-
     while (MOVE_bUpdateMovementLevel(&u8Level))
     {
         if (bInService)
@@ -693,6 +752,15 @@ static void MOVE_vEvalMovementLevel(void)
         if (bStreamOn)
             MOVE_vStreamSample();
     }
+
+#ifdef ENABLE_MOVE_LEVEL_LED
+    /* Level LED, see the file header: the state the batch's last sample left
+     * (MOVE_vEvalTrigger), written once - the GPIO level holds it through the
+     * STOP2 that follows. Out of service no sample is judged, so it is off. */
+    if (!bInService)
+        bLevelLed = false;
+    MOVE_DRIVER_vLevelLed(bLevelLed);
+#endif
 }
 
 /* --------------------------------------------------------------------------

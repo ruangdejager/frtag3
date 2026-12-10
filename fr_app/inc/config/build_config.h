@@ -129,6 +129,21 @@
  * no RAM. */
 #define ENABLE_MOVEMENT_SENSOR_DATA_API
 
+/* Movement level LED, for testing the high-activity triggers on the bench:
+ * the fr9's movement LED (move.c), on green. Per accelerometer sample, on
+ * while the level is at or above the day-time zone's maxLevel in an active
+ * zone, off below it - lit exactly while the trigger window counter is
+ * climbing. It works in STOP2: the FIFO is drained at every 1 Hz wake and the
+ * pin takes the state the batch's last sample left. Green then belongs to
+ * this option: the sleep indicator, GPS and shake flashes cannot clear it.
+ * Like the fr9 it obeys the fr9 LED setting (code 61 keeps it dark).
+ * Secondary only (Movement does not run on a primary). Needs ENABLE_LEDS.
+ *
+ * Off in every release image: a lit LED on an animal that is moving all day
+ * costs battery. Consumed by fr_app/Worker/Movement/Movement.c, through
+ * HAL_SYSTEM_vSetGreenHold (Hal/src/hal_system.c). */
+#define ENABLE_MOVE_LEVEL_LED
+
 /* --------------------------------------------------------------------------
  * External flash bring-up and diagnostics
  *
@@ -279,6 +294,11 @@
  * line reader (FrKernel.c), which only exists with FRKERNEL_INTERFACE_UART. */
 #if defined(FR9_LINK_ON_DEBUG_UART) && !defined(FRKERNEL_INTERFACE_UART)
 #  error "build_config.h: FR9_LINK_ON_DEBUG_UART needs FRKERNEL_INTERFACE_UART"
+#endif
+/* The level LED is an LED: with ENABLE_LEDS off every BSP_LED_* call is a
+ * no-op and the option would silently show nothing. */
+#if defined(ENABLE_MOVE_LEVEL_LED) && !defined(ENABLE_LEDS)
+#  error "build_config.h: ENABLE_MOVE_LEVEL_LED needs ENABLE_LEDS"
 #endif
 
 #endif /* CONFIG_BUILD_CONFIG_H_ */

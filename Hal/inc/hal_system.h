@@ -87,4 +87,15 @@ void HAL_SYSTEM_vSetMeasureIndicator(bool bActive);
 void HAL_SYSTEM_vSetIndicatorLedsEnabled(bool bEnabled);
 bool HAL_SYSTEM_bIndicatorLedsEnabled(void);
 
+/* Green hold: true lights green and keeps it lit - the sleep indicator (STOP2
+ * entry, light-path flash), its GPS companion flash, the LED setting going
+ * dark and Movement's shake flash all leave it on - until the holder passes
+ * false, which turns it off. GPIO levels are retained in STOP2, so a held LED
+ * stays lit through sleep. The hold itself ignores the LED setting; the one
+ * holder, the bench-only movement level LED (ENABLE_MOVE_LEVEL_LED,
+ * Movement.c), checks it before lighting, as the fr9 does. Call from task
+ * context. */
+void HAL_SYSTEM_vSetGreenHold(bool bHold);
+bool HAL_SYSTEM_bGreenHeld(void);
+
 #endif /* INC_HAL_SYSTEM_H_ */

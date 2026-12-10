@@ -80,6 +80,17 @@ static volatile bool bGpsActive = false;
  * boot, until the system says otherwise. */
 static volatile bool bIndicatorLedsEnabled = true;
 
+/* Green hold (HAL_SYSTEM_vSetGreenHold): while set, green stays lit and every
+ * routine path in this file that would turn it off - the sleep indicator at
+ * STOP2 entry and in the light-path flash, the GPS companion flash, the LED
+ * setting going dark - leaves it on instead. Only the holder clears it. */
+static volatile bool bGreenHeld = false;
+
+static void HAL_SYSTEM_vGreenOff(void)
+{
+    if (!bGreenHeld) BSP_LED_Off(LED_GREEN);
+}
+
 static void HAL_SYSTEM_vSleepLedOn(void)
 {
     if (!bIndicatorLedsEnabled) return;
@@ -101,11 +112,11 @@ static void HAL_SYSTEM_vSleepLedOff(void)
     if (eSleepLed == HAL_SYSTEM_SLEEP_LED_RED)
     {
         BSP_LED_Off(LED_RED);
-        if (bGpsActive) BSP_LED_Off(LED_GREEN);
+        if (bGpsActive) HAL_SYSTEM_vGreenOff();
     }
     else
     {
-        BSP_LED_Off(LED_GREEN);
+        HAL_SYSTEM_vGreenOff();
         if (bGpsActive) BSP_LED_Off(LED_RED);
     }
 }
@@ -120,7 +131,7 @@ void HAL_SYSTEM_vSetGpsActive(bool bActive)
      * so it can't be stranded lit once it stops being driven. */
     if (!bActive)
     {
-        if (eSleepLed == HAL_SYSTEM_SLEEP_LED_RED) BSP_LED_Off(LED_GREEN);
+        if (eSleepLed == HAL_SYSTEM_SLEEP_LED_RED) HAL_SYSTEM_vGreenOff();
         else                                       BSP_LED_Off(LED_RED);
     }
 }
@@ -151,7 +162,7 @@ void HAL_SYSTEM_vSetSleepIndicatorLed(HalSystemSleepLed_e eLed)
     }
     else
     {
-        BSP_LED_Off(LED_GREEN);
+        HAL_SYSTEM_vGreenOff();
         if (bIndicatorLedsEnabled) BSP_LED_On(LED_RED);
     }
     eSleepLed = eLed;
@@ -169,13 +180,32 @@ void HAL_SYSTEM_vSetIndicatorLedsEnabled(bool bEnabled)
     if (!bEnabled)
     {
         BSP_LED_Off(LED_RED);
-        BSP_LED_Off(LED_GREEN);
+        HAL_SYSTEM_vGreenOff();
     }
 }
 
 bool HAL_SYSTEM_bIndicatorLedsEnabled(void)
 {
     return bIndicatorLedsEnabled;
+}
+
+void HAL_SYSTEM_vSetGreenHold(bool bHold)
+{
+    if (bHold == bGreenHeld) return;
+
+    /* The flag is read by the idle hook (vPortSuppressTicksAndSleep), which
+     * cannot run while the calling task is running, and no ISR drives the
+     * LEDs, so flag and pin need no critical section. Releasing turns green
+     * off at once; if green is the sleep indicator and the device is awake,
+     * the next light-path pass or wake lights it again. */
+    bGreenHeld = bHold;
+    if (bHold) BSP_LED_On(LED_GREEN);
+    else       BSP_LED_Off(LED_GREEN);
+}
+
+bool HAL_SYSTEM_bGreenHeld(void)
+{
+    return bGreenHeld;
 }
 
 HalSystemSleepLed_e HAL_SYSTEM_eGetSleepIndicatorLed(void)

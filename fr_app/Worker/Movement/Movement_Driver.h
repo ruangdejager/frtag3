@@ -44,9 +44,16 @@ static inline void MOVE_DRIVER_vLedOn(void)
 static inline void MOVE_DRIVER_vLedOff(void)
 {
     if (HAL_SYSTEM_eGetSleepIndicatorLed() == HAL_SYSTEM_SLEEP_LED_RED)
-        BSP_LED_Off(LED_GREEN);
+    {
+        /* Green held by the movement level LED: leave it lit. */
+        if (!HAL_SYSTEM_bGreenHeld())
+            BSP_LED_Off(LED_GREEN);
+    }
     else
         BSP_LED_Off(LED_RED);
 }
+
+/* Movement level LED (ENABLE_MOVE_LEVEL_LED): green held on / released. */
+#define MOVE_DRIVER_vLevelLed(bOn)          HAL_SYSTEM_vSetGreenHold(bOn)
 
 #endif /* WORKER_MOVEMENT_MOVEMENT_DRIVER_H_ */

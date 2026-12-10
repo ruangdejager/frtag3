@@ -38,9 +38,12 @@
 
 #define MOVE_ALARM_TRACKING_UPDATE_INTERVAL     30
 
-/* Time-of-day active bitmask defaults */
+/* Time-of-day active bitmask defaults. Bit (4 * dayOfWeek + DTZ), Sunday = 0,
+ * MORNING = 0 .. NIGHT = 3. Every zone of every day (2026-12-10): triggers
+ * count around the clock. It was 0x0CCCCCCC, the fr9's afternoon-and-night
+ * default, which left the tag blind to activity from 05:00 to 19:00 (summer). */
 #define MOVE_ALARM_TIME_OF_DAY_ACT_MIN          UINT32_C(0)
-#define MOVE_ALARM_TIME_OF_DAY_ACT_DEF          UINT32_C(0x0CCCCCCC)
+#define MOVE_ALARM_TIME_OF_DAY_ACT_DEF          UINT32_C(0x0FFFFFFF)
 #define MOVE_ALARM_TIME_OF_DAY_ACT_MAX          UINT32_C(0x0FFFFFFF)
 
 /* Move alarm level settings (min / def / max) */

@@ -180,6 +180,9 @@ void INIT_vInitialization(void *parameters)
 #ifdef ENABLE_MOVEMENT_SENSOR_DATA_API
         " ENABLE_MOVEMENT_SENSOR_DATA_API\r\n"
 #endif
+#ifdef ENABLE_MOVE_LEVEL_LED
+        " ENABLE_MOVE_LEVEL_LED\r\n"
+#endif
 #ifdef ENABLE_FLASH_SELFTEST_DESTRUCTIVE
         " ENABLE_FLASH_SELFTEST_DESTRUCTIVE\r\n"
 #endif
