@@ -53,10 +53,10 @@
 // #define FRKERNEL_INTERFACE_LORA_CONSOLE   /* operator console rig        */
 
 /* Kernel presence beacon (needs FRKERNEL_INTERFACE_LORA). Between scheduled
- * wakes the tag beacons its id every 10-20 s and listens ~30 ms after each, so
+ * wakes the tag beacons its id every 20-40 s and listens ~30 ms after each, so
  * a console can list it ("scan") and connect to it ("c <n>", "scan bulk")
  * within one beacon period, without a shake or a scheduled wake. Costs on the
- * order of 40 uA averaged at the default period - see FRKERNEL_PRESENCE_MIN_MS
+ * order of 20 uA averaged at the default period - see FRKERNEL_PRESENCE_MIN_MS
  * in fr_app/Worker/FrKernel/FrKernel_Config.h, which is the knob. Off: the tag
  * never beacons and connects only in the shake and wake windows; the console
  * side is always built. Consumed by FrKernel.c (tag) and LoraRadio.c. */
@@ -68,6 +68,34 @@
  * -------------------------------------------------------------------------- */
 #define DEBUG_OUTPUT_UART
 // #define DEBUG_OUTPUT_USB               /* not yet implemented -- stub bodies only */
+
+/* --------------------------------------------------------------------------
+ * fr9 link on the debug UART (bench only)
+ *
+ * A primary's link to the fr9 is USART1 on J5 plus the PA0 wake line. With
+ * this option the primary also carries that link over the debug UART, so a PC
+ * on the ST-LINK's virtual COM port can stand in for the fr9 and the whole
+ * primary flow - RDY, AT+TSREQ, AT+SETREQ, the AT+BLOG upload, the firmware
+ * check - runs before a daughter board ever sees an fr9. Made for the first
+ * V3 RevA primary (2026-12-09), which had no fr9 to plug into.
+ * build_scripts/fr9_sim.ps1 is the PC side.
+ *
+ * Framing, so the fr9 traffic and the debug log can share one wire:
+ *   tag -> PC  every byte the tag sends the fr9 also goes out as a debug line:
+ *              "@FR>" + an AT command, "@FR#" + hex for the binary upload,
+ *              "@FR+" when PA0 rises (the fr9's cue to answer RDY) and "@FR-"
+ *              when it falls.
+ *   PC -> tag  a line starting with '@' is fr9 traffic, never a kernel
+ *              command: "@<text>" reaches the Farmranger driver as "<text>\r\n",
+ *              "@#<hex>" as the raw bytes (OTA block pull). Lines are capped by
+ *              FRKERNEL_LINE_BUF_LEN, so hex comes in short lines.
+ * USART1 and PA0 keep doing what they always do, so a real fr9 on J5 would
+ * still see the tag; do not connect one to an image with this option, or the
+ * tag hears two loggers answer.
+ *
+ * Off in every release image. Consumed by fr_app/Device/Farmranger/Farmranger.c
+ * (both directions) and fr_app/Worker/FrKernel/FrKernel.c (the '@' routing). */
+#define FR9_LINK_ON_DEBUG_UART
 
 /* --------------------------------------------------------------------------
  * Feature toggles
@@ -246,6 +274,11 @@
 /* Tag UART commands arrive on the debug UART. */
 #if defined(FRKERNEL_INTERFACE_UART) && !defined(DEBUG_OUTPUT_UART)
 #  error "build_config.h: FRKERNEL_INTERFACE_UART needs DEBUG_OUTPUT_UART"
+#endif
+/* The PC's half of the simulated fr9 link arrives through the kernel's UART
+ * line reader (FrKernel.c), which only exists with FRKERNEL_INTERFACE_UART. */
+#if defined(FR9_LINK_ON_DEBUG_UART) && !defined(FRKERNEL_INTERFACE_UART)
+#  error "build_config.h: FR9_LINK_ON_DEBUG_UART needs FRKERNEL_INTERFACE_UART"
 #endif
 
 #endif /* CONFIG_BUILD_CONFIG_H_ */

@@ -27,7 +27,7 @@
  *     traffic. A session opened there takes the device out of that campaign.
  * and the kernel opens one itself:
  *   - FRKERNEL_WINDOW_PRESENCE for FRKERNEL_PRESENCE_CONNECT_MS around each
- *     presence beacon (ENABLE_KERNEL_PRESENCE_BEACON): every 10-20 s between
+ *     presence beacon (ENABLE_KERNEL_PRESENCE_BEACON): every 20-40 s between
  *     scheduled wakes, the tag beacons its id and listens ~30 ms. Only a
  *     console that heard that beacon and answered at once gets in, so it is
  *     still the operator's deliberate choice of this tag, not a console left

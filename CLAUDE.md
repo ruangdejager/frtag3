@@ -28,7 +28,7 @@ crossing). See `Hal/hal_bsp.h` for the pin map.
 | `Hal/` | This project's hardware abstraction over ST's HAL. |
 | `Platform/` | OS-level services above `Hal/`: heartbeat scheduler, settings engine, RTC/datetime, string helpers. |
 | `fr_app/` | The Farmranger application. |
-| `build_scripts/` | `create_release_hex_files.ps1`, the CubeIDE post-build packaging and publish step. |
+| `build_scripts/` | `create_release_hex_files.ps1`, the CubeIDE post-build packaging and publish step. `fr9_sim.ps1` plays the fr9 for a primary on the bench over the debug UART (ST-LINK VCP): needs an image built with `FR9_LINK_ON_DEBUG_UART` (`build_config.h`), which also carries the USART1/PA0 link on the debug UART as `@`-framed lines; the script answers RDY, `AT+TSREQ` (PC UTC), `AT+SETREQ`, `AT+BLOG` (decodes and CRC-checks the upload) and the firmware check (`FW,NONE`, or with `-FwBin <app .bin>` it offers that image - version from its `.fw_info` - and serves `AT+FWGET` blocks as 14-byte `@#` lines, the most FrKernel's 32-byte UART line buffer takes). `-Reset` resets the tag over SWD first (`-StlinkSn` picks the ST-LINK when several are plugged in). Bench only - off in release images. |
 | `production/` | `provision_tag.ps1`: the production station, started by double-clicking `provision_secondary.cmd` or `provision_primary.cmd` (both pass `-NoOtii` until the Otii is licensed; extra options pass through). Flashes over SWD (ST-LINK), talks to the tag on the ST-LINK VCP (debug UART), runs the kernel `u` production test, writes the serial (`N`), reads a secondary's LoRaWAN DevEUI (`l`) and appends each passing secondary to a git-ignored TTN Console import file (`ttn_import_<date>.csv`, which carries the AppKey from `lorawan_keys.h`), puts a secondary in production sleep (`P`) and logs every run to a CSV test log. A passing unit gets its label (logo, QR code and serial from one string) printed on the Brother PT-P750W by `print_label.ps1`, which fills the P-touch layout `frtag3_label.lbx` (objects `QR` and `Serial`) through Brother b-PAC. Each unit gets a git-ignored folder `units/<serial>` with a report and transcript per run, `info.txt` (identity and run history), the operator's `notes.txt` and `print_label.cmd` to reprint its label. With an Otii Arc (driven through `otii_agent.lua` under `otiicli`) it also power-cycles the board and measures sleep / all-on / sleep current; without one it carries on without power data. |
 
 ### Layering
@@ -216,10 +216,14 @@ The serial number is not a setting. `fr_app/settings/Identity.c` keeps it write-
 OTP (first 512 B, 32 correction slots; the rest of OTP is unallocated) with a mirror in the NOR
 identity sector at 0x3C000, as a 16-byte record holding serial, radio id and a CRC-32 that
 folds in the 96-bit UID. It is written only by the kernel command `N <serial> <radio id> [fix]`
-and read with `n`. Serials are 8 hex digits `0xVRNNNNNN`: hardware version (3 for frtag3; the
-same version means the same code base and image), hardware revision 1..F (V3 RevA = 1), unit
-number 000001..FFFFFF. The first unit is `31000001`. The firmware refuses to write any other
-form, but reads any CRC-valid record.
+and read with `n`. Serials are 8 hex digits `0xVRCNNNNN`: hardware version (3 for frtag3; the
+same version means the same code base and image), hardware revision 1..F (V3 RevA = 1), product
+class, unit number. Class F is a primary (the fr9 radio add-on, `31F00001`..`31FFFFFF`); any
+other class is a secondary (the tag, counted straight through `31000001`..`31EFFFFF`), so a
+primary never carries a tag serial. The first tag is `31000001`, the first primary `31F00001`.
+The firmware refuses to write any other form, or a serial whose class does not match the
+ROLE_BIT0 strap (`IDENTITY_SET_WRONG_ROLE`), but reads any CRC-valid record. The production
+station allocates from the series of its `-Role`.
 
 Production sleep is persisted: `Settings_EE.inService` is false until a secondary is woken by
 solar or a shake, and kernel `P` clears it again. Every boot holds the MCU awake for

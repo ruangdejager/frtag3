@@ -111,6 +111,40 @@ uint32_t HAL_RTC_u32GetMsOfDay(void)
     return (((hh * 3600U) + (mm * 60U) + ss) * 1000U) + sub_ms;
 }
 
+/* --------------------------------------------------------------------------
+ * HAL_RTC_vResyncShadowAfterStop
+ * Makes the calendar shadow registers (SSR/TR/DR) current again after a STOP
+ * mode wake. The APB clock is off in STOP2, so the shadows are not refreshed
+ * while the core sleeps: until RSF is set again (it is set every two RTCCLK
+ * periods, ~61 us at 32.768 kHz) they still hold the time at which the core
+ * went to sleep (RM0461, RTC "Reading the calendar": after a low-power wake
+ * the software must clear RSF and wait for it to be set again before reading).
+ *
+ * vPortSuppressTicksAndSleep reads the "after" time straight after the wake
+ * and books the difference into the FreeRTOS tick, so a stale read there
+ * would lose slept time. Added 2026-12-10 while chasing RTOS time running
+ * slow across STOP2 on the first V3 RevA primary; that turned out to be the
+ * tick-step clamp in vPortSuppressTicksAndSleep, not this - but the reference
+ * manual requires the resync, and it costs ~61 us per wake.
+ *
+ * HAL_RTC_WaitForSynchro() is not used: its timeout runs on HAL_GetTick(),
+ * and this runs with SysTick stopped and interrupts masked. The spin is
+ * bounded instead; if RSF never comes back (it always does within ~61 us)
+ * the read is simply as stale as it was before this fix.
+ * -------------------------------------------------------------------------- */
+#define HAL_RTC_RSF_SPIN_MAX    20000U   /* >> 61 us at any SYSCLK this board runs */
+
+void HAL_RTC_vResyncShadowAfterStop(void)
+{
+    __HAL_RTC_WRITEPROTECTION_DISABLE(&hrtc);
+    CLEAR_BIT(RTC->ICSR, RTC_ICSR_RSF);
+    __HAL_RTC_WRITEPROTECTION_ENABLE(&hrtc);
+
+    for (uint32_t i = 0U; (i < HAL_RTC_RSF_SPIN_MAX) && (READ_BIT(RTC->ICSR, RTC_ICSR_RSF) == 0U); i++)
+    {
+    }
+}
+
 void HAL_RTC_vRegisterWKUPCallback(rtc_tick_callback_t function)
 {
     one_second_callback = function;

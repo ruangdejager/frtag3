@@ -26,6 +26,12 @@ uint64_t HAL_RTC_u64GetValue(void);
  * RTC wakeup ISR still pending. Resolution ≈ 1/(SynchPrediv+1) s. Wraps at
  * midnight (86_400_000); callers must handle the wrap across a sleep. */
 uint32_t HAL_RTC_u32GetMsOfDay(void);
+
+/* Refresh the calendar shadow registers after a STOP wake (clear RSF, wait for
+ * it to set again; bounded spin, no HAL tick). Called by HAL_SYSTEM_vEnterStop2
+ * right after the clocks are back, so every calendar read after a wake -
+ * including the tickless-idle elapsed-time read - sees the current time. */
+void HAL_RTC_vResyncShadowAfterStop(void);
 void HAL_RTC_vRegisterWKUPCallback(rtc_tick_callback_t function);
 void HAL_RTC_vRegisterAlarmACallback(rtc_hourAlarm_callback_t function);
 void HAL_RTC_vRegisterAlarmBCallback(rtc_hourAlarm_callback_t function);

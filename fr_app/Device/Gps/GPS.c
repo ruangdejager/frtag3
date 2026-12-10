@@ -573,7 +573,7 @@ void GPS_vRequestFix(bool bAutoShutdownIn, uint32_t u32TtffTimeoutS, bool bForce
     /* ---- Power-class gate ---- */
     if ((POWER_tGetState() & POWER_CLASS_NORMAL) == 0U)
     {
-        DBG("gps: request refused — power class not NORMAL\r\n");
+        DBG("gps: request refused - power class not NORMAL\r\n");
         osEventFlagsClear(xGpsResultFlags, GPS_RESULT_ALL_BITS);
         osEventFlagsSet(xGpsResultFlags,   GPS_RESULT_NO_POWER_BIT);
         osMutexRelease(xGpsLock);
@@ -618,7 +618,7 @@ void GPS_vRequestFix(bool bAutoShutdownIn, uint32_t u32TtffTimeoutS, bool bForce
         eState = GPS_STATE_ACQUIRING;
         osEventFlagsClear(xGpsResultFlags, GPS_RESULT_ALL_BITS);
         osThreadFlagsSet(GPS_vDispatcherTask_handle, GPS_DISP_TRIGGER_BIT);
-        DBG("gps: request — dispatcher kicked (auto=%u)\r\n", (unsigned)bAutoShutdownIn);
+        DBG("gps: request - dispatcher kicked (auto=%u)\r\n", (unsigned)bAutoShutdownIn);
         break;
 
     case GPS_STATE_ACQUIRING:
@@ -632,7 +632,7 @@ void GPS_vRequestFix(bool bAutoShutdownIn, uint32_t u32TtffTimeoutS, bool bForce
             /* A live fix is available (either from the original acquisition or
              * acquired in the interim after a timeout).  Signal FIX_OK immediately
              * so any concurrent GPS_eWaitForFix() caller is released at once. */
-            DBG("gps: request — live fix available, signalling FIX_OK immediately\r\n");
+            DBG("gps: request - live fix available, signalling FIX_OK immediately\r\n");
             osEventFlagsClear(xGpsResultFlags, GPS_RESULT_ALL_BITS);
             osEventFlagsSet(xGpsResultFlags, GPS_RESULT_FIX_OK_BIT);
             if (bAutoShutdownIn)
@@ -649,7 +649,7 @@ void GPS_vRequestFix(bool bAutoShutdownIn, uint32_t u32TtffTimeoutS, bool bForce
              * waiting at its outer loop; sending TRIGGER_BIT causes it to call
              * GPS_vSessionArm(), which skips the power-on (bGpsPowered=true) and
              * only resets the session counters. */
-            DBG("gps: request — no fix in FIX_HELD, re-arming session\r\n");
+            DBG("gps: request - no fix in FIX_HELD, re-arming session\r\n");
             osEventFlagsClear(xGpsResultFlags, GPS_RESULT_ALL_BITS);
             osThreadFlagsSet(GPS_vDispatcherTask_handle, GPS_DISP_TRIGGER_BIT);
         }
@@ -1225,7 +1225,7 @@ static void GPS_vDispatcherTask(void *parameters)
             /* 5 s poll tick — re-check power class for mid-session loss */
             if ((POWER_tGetState() & POWER_CLASS_NORMAL) == 0U)
             {
-                DBG("gps: power class dropped mid-session — aborting\r\n");
+                DBG("gps: power class dropped mid-session - aborting\r\n");
                 osMutexAcquire(xGpsLock, osWaitForever);
                 if (eState != GPS_STATE_IDLE) GPS_vPowerOff();
                 osMutexRelease(xGpsLock);

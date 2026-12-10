@@ -124,7 +124,7 @@ static void SOLAR_vSampleTask(void *pvParameters)
 
         if (!bConvOk)
         {
-            DBG_LOG("solar: ADC conversion timeout — sample skipped\r\n");
+            DBG_LOG("solar: ADC conversion timeout - sample skipped\r\n");
             continue;
         }
 
@@ -146,7 +146,7 @@ static void SOLAR_vSampleTask(void *pvParameters)
              * u16VsolarLastMV stays 0, which is the safe direction (the tag
              * stays asleep), so no validity gate is needed here. This task has
              * a 3x stack, so it can afford the log line. */
-            DBG_LOG("solar: implausible VREFINT (raw %u) — sample skipped\r\n",
+            DBG_LOG("solar: implausible VREFINT (raw %u) - sample skipped\r\n",
                     (unsigned)u16RawVref);
             continue;
         }

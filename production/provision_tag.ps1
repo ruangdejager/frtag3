@@ -49,8 +49,9 @@
 #      what the firmware said. After that reset a secondary runs its boot GPS
 #      fix again and then goes back to production sleep by itself (it is not
 #      in service); with an Otii the board is switched off long before that.
-#   7b. A unit that passed everything gets its label printed on the Brother
-#      PT-P750W (print_label.ps1, see "Labels" below).
+#   7b. A secondary that passed everything gets its label printed on the
+#      Brother PT-P750W (print_label.ps1, see "Labels" below). Primaries get
+#      no label.
 #   8. Switches the Otii off, appends one row to the production test log and
 #      updates the unit's own folder (see "Unit folders" below).
 #
@@ -61,7 +62,10 @@
 # Labels
 #   print_label.ps1 fills the P-touch Editor layout frtag3_label.lbx (logo, QR
 #   code, serial in text; the QR code and the text come from one string, so
-#   they always match) and prints it through Brother b-PAC. Only a unit that
+#   they always match) and prints it through Brother b-PAC. Labels are for
+#   secondaries (the collar tag) only: a primary is built into the fr9 and is
+#   not labelled, so a primary run prints nothing and its folder gets no
+#   print_label.cmd. Only a unit that
 #   passed, with its serial verified in OTP, gets one. A label that does not
 #   print - no b-PAC, printer off, tape out - is a note, not a failure: the
 #   unit itself is good, and its folder holds print_label.cmd to print the
@@ -83,12 +87,22 @@
 # fr_app/settings/Identity_Config.h); a wrong one can only be superseded with
 # -Fix, and each chip has 32 slots for that in total.
 #
-# Serial number format: 8 hex digits, 0xVRNNNNNN - V hardware version (3 for
+# Serial number format: 8 hex digits, 0xVRCNNNNN - V hardware version (3 for
 # every frtag3; units with the same hardware version run the same code base),
-# R hardware revision (1..F, -HwRevision, Tagskaap V3 RevA = 1), NNNNNN unit
-# number within that revision (000001..FFFFFF). The first unit is 31000001.
-# A new unit gets the next free number in its revision from the unit database;
-# -Serial overrides that. The firmware refuses any other format.
+# R hardware revision (1..F, -HwRevision, Tagskaap V3 RevA = 1), C product
+# class, NNNNN unit number. The class keeps the two products apart: a primary
+# is the radio add-on for the fr9, not a tag, and must never carry a number
+# from the tag series.
+#   secondary (tag)         C = 0..E, counted straight through as the top
+#                           digit of the unit number: 31000001 .. 31EFFFFF
+#   primary (radio add-on)  C = F: 31F00001 .. 31FFFFFF
+# A new unit gets the next free number in its role's series and revision from
+# the unit database; -Serial overrides that, but only with a serial of the
+# station's -Role. The firmware refuses any other format, and refuses a serial
+# whose class does not match the board's role strap.
+# A chip that already holds a serial of the other series (serialised before
+# the class digit existed, or on the wrong launcher) stops the run; -Fix then
+# gives it the next number of its own series, using one OTP slot.
 #
 # The unit database is this station's own file. Two stations each with their
 # own database would hand out the same numbers: run one station, or share the
@@ -131,6 +145,7 @@
 #   .\provision_tag.ps1 -Role primary -NoOtii
 #   .\provision_tag.ps1 -Role secondary -DryRun          (read and check only)
 #   .\provision_tag.ps1 -Role secondary -Serial 31000123 -Fix
+#   .\provision_tag.ps1 -Role primary -Fix               (primary holding a tag serial: next 31Fnnnnn)
 #   .\provision_tag.ps1 -Role secondary -HwRevision 2    (first RevB unit: 32000001)
 #
 # Exit code 0 when every check passed, 1 otherwise.
@@ -208,7 +223,11 @@ $BOOT_WINDOW_S     = 30           # APP_BOOT_WINDOW_MS, DeviceDiscovery.h
 $BOOT_GPS_TIMEOUT_S = 300         # DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S, DeviceDiscovery.h
 $SN_HW_VERSION     = 3            # IDENTITY_SERIAL_HW_VERSION, Identity_Config.h
 $SN_FAMILY_MASK    = 0xFF000000L  # version + revision digits
-$SN_UNIT_MASK      = 0x00FFFFFFL  # IDENTITY_SERIAL_UNIT_MASK
+$SN_UNIT_MASK      = 0x00FFFFFFL  # IDENTITY_SERIAL_UNIT_MASK (secondary unit number, class digit included)
+$SN_PRIMARY_UNIT_MASK = 0x000FFFFFL # IDENTITY_SERIAL_PRIMARY_UNIT_MASK
+$SN_CLASS_SHIFT    = 20           # IDENTITY_SERIAL_CLASS_SHIFT
+$SN_CLASS_PRIMARY  = 0xF          # IDENTITY_SERIAL_CLASS_PRIMARY
+$SN_SECONDARY_LAST = 0x00EFFFFFL  # last secondary unit number: class E, unit FFFFF
 # The Things Stack registration values for these tags. They must match what
 # the firmware speaks: LoRaWAN 1.0.4 (LORAMAC_SPECIFICATION_VERSION,
 # lorawan_conf.h), RP002 1.0.1 (REGION_VERSION 0x02010001, RegionVersion.h),
@@ -357,11 +376,51 @@ function ConvertFrom-SerialText([string] $text) {
     return [long]::Parse($t, [Globalization.NumberStyles]::HexNumber)
 }
 
-# Same rule as IDENTITY_bSerialFormatOk: version 3, revision 1..F, unit 1..FFFFFF.
+# Same rule as IDENTITY_bSerialIsPrimary: class digit (the third) is F.
+function Test-SerialIsPrimary([long] $sn) {
+    return ((($sn -shr $SN_CLASS_SHIFT) -band 0xF) -eq $SN_CLASS_PRIMARY)
+}
+
+# 'primary' or 'secondary' - the role a serial belongs to, by its class digit.
+function Get-SerialRole([long] $sn) {
+    if (Test-SerialIsPrimary $sn) { return 'primary' }
+    return 'secondary'
+}
+
+# The series each role draws from, for messages.
+function Get-SeriesText([string] $role) {
+    if ($role -eq 'primary') { return '3RFnnnnn' }
+    return '3R000001-3REFFFFF'
+}
+
+# Same rule as IDENTITY_bSerialFormatOk: version 3, revision 1..F, and a
+# non-zero unit number in its class (secondary 1..EFFFFF, primary 1..FFFFF).
 function Test-SerialFormat([long] $sn) {
+    $unit = $(if (Test-SerialIsPrimary $sn) { $sn -band $SN_PRIMARY_UNIT_MASK } else { $sn -band $SN_UNIT_MASK })
     return ((($sn -shr 28) -band 0xF) -eq $SN_HW_VERSION) -and
            ((($sn -shr 24) -band 0xF) -ne 0) -and
-           (($sn -band $SN_UNIT_MASK) -ne 0)
+           ($unit -ne 0)
+}
+
+# Next free serial for $role in revision -HwRevision: the highest one issued
+# in that series plus one, not the first gap - a gap may be a unit that failed
+# after its serial was written but before it reached the database.
+function New-Serial([long[]] $issuedAll, [string] $role) {
+    $family = ([long]$SN_HW_VERSION -shl 28) -bor ([long]$HwRevision -shl 24)
+    if ($role -eq 'primary') {
+        $first = $family -bor ([long]$SN_CLASS_PRIMARY -shl $SN_CLASS_SHIFT) -bor 1
+        $unitMask = $SN_PRIMARY_UNIT_MASK; $lastUnit = $SN_PRIMARY_UNIT_MASK
+    } else {
+        $first = $family + 1
+        $unitMask = $SN_UNIT_MASK; $lastUnit = $SN_SECONDARY_LAST
+    }
+    $issued = @($issuedAll | Where-Object { ($_ -band $SN_FAMILY_MASK) -eq $family -and (Get-SerialRole $_) -eq $role })
+    if ($issued.Count -eq 0) { return [long]$first }
+    $top = [long]($issued | Measure-Object -Maximum).Maximum
+    if (($top -band $unitMask) -ge $lastUnit) {
+        Stop-Run ("revision {0:X} has used all {1} serials ({2}) - the next units need a new -HwRevision" -f $HwRevision, $role, (Get-SeriesText $role))
+    }
+    return [long]($top + 1)
 }
 
 # Every serial in the unit database, parsed. A row that is not 8 hex digits
@@ -802,7 +861,7 @@ function Write-UnitFolder {
         'In database'  = $(if ($unit) { 'since ' + (Get-Col $unit 'Timestamp') } else { 'no' })
         'Latest run'   = ('{0} {1}' -f $R.Result, $R.Timestamp)
         'Firmware'     = $(if ($R.Contains('Fw')) { 'fw ' + $R.Fw + ' bl ' + $R.Bl } else { '' })
-        'Label'        = $(if ($script:ChipSerial) { 'print_label.cmd reprints it (optional argument: copies)' } else { 'none until the unit has a serial' })
+        'Label'        = $(if ($Role -eq 'primary') { 'none - primaries are not labelled' } elseif ($script:ChipSerial) { 'print_label.cmd reprints it (optional argument: copies)' } else { 'none until the unit has a serial' })
     }
     foreach ($k in $id.Keys) { if ([string]$id[$k] -ne '') { $inf.Add(('{0,-14} {1}' -f $k, $id[$k])) } }
     $inf.Add('')
@@ -819,8 +878,9 @@ function Write-UnitFolder {
 
     # print_label.cmd: double-click to reprint. Absolute path to this station's
     # print_label.ps1, with the repo-relative one as a fallback for a units
-    # folder that was copied along with the repo.
-    if ($script:ChipSerial) {
+    # folder that was copied along with the repo. Secondaries only - primaries
+    # are not labelled.
+    if ($script:ChipSerial -and $Role -eq 'secondary') {
         Set-Content -Path (Join-Path $dir 'print_label.cmd') -Encoding ASCII -Value @(
             '@echo off',
             "rem Reprints the label of frtag3 unit $($script:ChipSerial). Written by provision_tag.ps1.",
@@ -915,25 +975,28 @@ try {
     if ($Serial -ne '') {
         $sn = ConvertFrom-SerialText $Serial
         if ($null -eq $sn) { Stop-Run "-Serial '$Serial' is not 8 hex digits (e.g. 31000001)" }
-    } elseif ($byChip.Count -gt 0) {
-        $sn = Get-DbSerial $byChip[-1]
-    } elseif ($otpCur) {
-        $sn = [long]$otpCur.Serial
-    } else {
-        # Next free unit number in this revision. The highest one issued plus
-        # one, not the first gap: a gap may be a unit that failed after its
-        # serial was written but before it reached the database.
-        $family = ([long]$SN_HW_VERSION -shl 28) -bor ([long]$HwRevision -shl 24)
-        $issued = @($dbSerials | Where-Object { ($_ -band $SN_FAMILY_MASK) -eq $family })
-        if ($issued.Count -eq 0) {
-            $sn = $family + 1
-        } else {
-            $top = [long]($issued | Measure-Object -Maximum).Maximum
-            if (($top -band $SN_UNIT_MASK) -eq $SN_UNIT_MASK) {
-                Stop-Run ("revision {0:X} has used all {1} unit numbers - the next units need a new -HwRevision" -f $HwRevision, $SN_UNIT_MASK)
-            }
-            $sn = [long]$top + 1
+        if ((Get-SerialRole $sn) -ne $Role) {
+            Stop-Run ("-Serial {0} is a {1} serial; a {2} takes {3}" -f (Format-Serial $sn), (Get-SerialRole $sn), $Role, (Get-SeriesText $Role))
         }
+    } else {
+        # Keep the serial this chip already has - unless it is from the other
+        # role's series. A radio add-on must not go out with a tag number (nor
+        # a tag with an add-on number), and the firmware would refuse to write
+        # it anyway, so that needs -Fix and gets the next number of its own.
+        $sn = $null
+        if ($byChip.Count -gt 0) { $sn = Get-DbSerial $byChip[-1] }
+        elseif ($otpCur)         { $sn = [long]$otpCur.Serial }
+        if ($null -ne $sn -and (Get-SerialRole $sn) -ne $Role) {
+            if (-not $Fix) {
+                Stop-Run (("this chip has {0} serial {1}, but the station is set up for a {2} ({3}). " +
+                           "If the board really is a {2}, re-run with -Fix to give it the next {2} serial " +
+                           "(uses one OTP slot); otherwise use the {1} launcher.") -f
+                          (Get-SerialRole $sn), (Format-Serial $sn), $Role, (Get-SeriesText $Role))
+            }
+            Log ("Chip has {0} serial {1}; -Fix: re-serialising from the {2} series" -f (Get-SerialRole $sn), (Format-Serial $sn), $Role) 'Yellow'
+            $sn = $null
+        }
+        if ($null -eq $sn) { $sn = New-Serial $dbSerials $Role }
     }
     $snText = Format-Serial $sn
 
@@ -952,12 +1015,12 @@ try {
     if (-not (Test-SerialFormat $sn)) {
         # The firmware refuses to write such a serial, so stop before testing.
         # A unit that already holds one keeps it; it is only flagged.
-        if ($needWrite) { Stop-Run "serial $snText is not in the 3Rnnnnnn format (version 3, revision 1-F, unit 000001-FFFFFF)" }
+        if ($needWrite) { Stop-Run "serial $snText is not in the 3Rnnnnnn format (version 3, revision 1-F, unit 000001-EFFFFF for a secondary, F00001-FFFFFF for a primary)" }
         Add-Note "serial $snText predates the 3Rnnnnnn format - re-serialise with -Serial <new> -Fix"
     }
     if ($needWrite -and $target.Otp.Free -eq 0) { Stop-Run 'no free OTP identity slot left on this chip' }
     $R.Serial = $snText
-    Log "Serial   $snText$(if ($needFix) { '  (correction)' } elseif (-not $needWrite) { '  (already in OTP)' })"
+    Log "Serial   $snText  ($Role series)$(if ($needFix) { '  (correction)' } elseif (-not $needWrite) { '  (already in OTP)' })"
 
     if ($DryRun) {
         Log 'DryRun: identity and database checks passed; nothing programmed, tested or written.' 'Yellow'
@@ -1129,7 +1192,9 @@ try {
 
     # -- 7b. Label: only for a unit that passed, with the serial it carries
     # verified in OTP, so a label can never name a serial the chip lacks.
-    if ($script:Fails.Count -eq 0 -and $script:ChipSerial -eq $snText) { Invoke-LabelPrint $snText }
+    # Primaries are not labelled: the add-on is built into the fr9.
+    if ($Role -eq 'primary') { $R.Label = 'n/a' }
+    elseif ($script:Fails.Count -eq 0 -and $script:ChipSerial -eq $snText) { Invoke-LabelPrint $snText }
 
     if ($script:Fails.Count -eq 0) { $exitCode = 0 }
 }

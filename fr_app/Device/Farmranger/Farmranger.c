@@ -16,6 +16,11 @@
  *
  * The bits are set on the CALLER thread (osThreadGetId() at enqueue time)
  * so that ATSend() is safely re-entrant from different calling tasks.
+ *
+ * Bench build: with FR9_LINK_ON_DEBUG_UART (build_config.h) the link is also
+ * carried over the debug UART, so a PC (build_scripts/fr9_sim.ps1) can play
+ * the fr9. Everything the tag sends goes through FARMRANGER_vTx and everything
+ * it receives through FARMRANGER_bReadByte, which is where the two paths meet.
  */
 
 #include "Farmranger.h"
@@ -110,6 +115,29 @@ static uint32_t u32FrWakeLowTick;
 /* ---- Device state ---- */
 bool bFRDeviceOn;
 
+/* ---- fr9 link on the debug UART (FR9_LINK_ON_DEBUG_UART, bench only) ----
+ * See the option in build_config.h for the framing. The PC's lines reach
+ * FARMRANGER_vSimRxLine() on the FrKernel task, which turns them back into the
+ * bytes an fr9 would have sent and queues them here; the RX task drains this
+ * ring next to USART1's own, so everything after it - the line queue, the
+ * AT parsers, the OTA raw capture - cannot tell a simulated fr9 from a real
+ * one. One producer (FrKernel task), one consumer (RX task): the head is
+ * written only by the first, the tail only by the second. 128 bytes holds
+ * several FRKERNEL_LINE_BUF_LEN lines, and the RX task (realtime priority)
+ * empties it as soon as it is notified. */
+#ifdef FR9_LINK_ON_DEBUG_UART
+#define FR_SIM_RX_RING_SIZE     128U        /* power of two */
+#define FR_SIM_RX_RING_MASK     (FR_SIM_RX_RING_SIZE - 1U)
+static volatile uint8_t  au8SimRx[FR_SIM_RX_RING_SIZE];
+static volatile uint16_t u16SimRxHead;      /* FrKernel task only */
+static volatile uint16_t u16SimRxTail;      /* RX task only       */
+
+/* Bytes per "@FR#" hex line on the way out. A whole AT+BLOG chunk
+ * (FR_BLOG_RECS_PER_CHUNK records, 48 B) is 96 hex digits, well inside the
+ * 255-byte DbgLog message. */
+#define FR_SIM_TX_HEX_BYTES     48U
+#endif
+
 /* Set from the fr9's ready line: true when it read "RDY,B", i.e. this logger
  * accepts the binary discovery upload. Written on the AT handler task inside
  * bParseRDY and read on the AppTask after bDeviceOn returns, which is a plain
@@ -150,6 +178,128 @@ static bool FARMRANGER_bParseSettings(const char *line, void *ctx);
 static bool FARMRANGER_bParseLoggerReady(const char *line, void *ctx);
 static bool FARMRANGER_bParseLogVerdict(const char *line, void *ctx);
 static bool FARMRANGER_bParseRDY(const char *line, void *ctx);
+static bool FARMRANGER_bReadByte(uint8_t *pu8Byte);
+static void FARMRANGER_vTx(const uint8_t *pu8Data, uint16_t u16Len, bool bBinary);
+
+#ifdef FR9_LINK_ON_DEBUG_UART
+/* --------------------------------------------------------------------------
+ * Simulated fr9 link (FR9_LINK_ON_DEBUG_UART)
+ * -------------------------------------------------------------------------- */
+static void FARMRANGER_vSimPutByte(uint8_t u8Byte)
+{
+    uint16_t u16Next = (uint16_t)((u16SimRxHead + 1U) & FR_SIM_RX_RING_MASK);
+    if (u16Next == u16SimRxTail)
+        return;                         /* full: drop, as a UART overrun would */
+    au8SimRx[u16SimRxHead] = u8Byte;
+    u16SimRxHead = u16Next;
+}
+
+static bool FARMRANGER_bSimReadByte(uint8_t *pu8Byte)
+{
+    if (u16SimRxTail == u16SimRxHead)
+        return false;
+    *pu8Byte     = au8SimRx[u16SimRxTail];
+    u16SimRxTail = (uint16_t)((u16SimRxTail + 1U) & FR_SIM_RX_RING_MASK);
+    return true;
+}
+
+static int FARMRANGER_iHexNibble(char c)
+{
+    if ((c >= '0') && (c <= '9')) return c - '0';
+    if ((c >= 'A') && (c <= 'F')) return c - 'A' + 10;
+    if ((c >= 'a') && (c <= 'f')) return c - 'a' + 10;
+    return -1;
+}
+
+void FARMRANGER_vSimRxLine(const char *pcLine)
+{
+    /* A real fr9 says nothing until the tag raises PA0, and the driver drops
+     * whatever it heard before then anyway. Holding the simulation to the same
+     * rule keeps a stray line typed between sessions out of the next one. */
+    if ((pcLine == NULL) || !bFrWakeHigh)
+        return;
+
+    if (pcLine[0] == '#')
+    {
+        /* Raw bytes as hex pairs; stop at the first character that is not. */
+        for (const char *p = &pcLine[1]; (p[0] != '\0') && (p[1] != '\0'); p += 2)
+        {
+            int iHi = FARMRANGER_iHexNibble(p[0]);
+            int iLo = FARMRANGER_iHexNibble(p[1]);
+            if ((iHi < 0) || (iLo < 0))
+                break;
+            FARMRANGER_vSimPutByte((uint8_t)((iHi << 4) | iLo));
+        }
+    }
+    else
+    {
+        for (const char *p = pcLine; *p != '\0'; p++)
+            FARMRANGER_vSimPutByte((uint8_t)*p);
+        FARMRANGER_vSimPutByte((uint8_t)'\r');
+        FARMRANGER_vSimPutByte((uint8_t)'\n');
+    }
+
+    FARMRANGER_vNotifyOnRX();
+}
+
+/* Copy what the tag just sent the fr9 onto the debug UART. Each piece starts
+ * on a fresh line ("\r\n" first): the debug log does not always end its own
+ * lines, and the PC finds the traffic by the "@FR" at the start of a line. */
+static void FARMRANGER_vSimTx(const uint8_t *pu8Data, uint16_t u16Len, bool bBinary)
+{
+    if (!bBinary)
+    {
+        /* An AT command: one line, its own CRLF replaced by ours. */
+        while ((u16Len > 0U) &&
+               ((pu8Data[u16Len - 1U] == '\r') || (pu8Data[u16Len - 1U] == '\n')))
+            u16Len--;
+        _DBG_("\r\n@FR>%.*s\r\n", (int)u16Len, (const char *)pu8Data);
+        return;
+    }
+
+    static const char acHex[] = "0123456789ABCDEF";
+    char acLine[4U + (FR_SIM_TX_HEX_BYTES * 2U) + 1U];
+    while (u16Len > 0U)
+    {
+        uint16_t u16Now = (u16Len < FR_SIM_TX_HEX_BYTES) ? u16Len : (uint16_t)FR_SIM_TX_HEX_BYTES;
+        size_t   o      = 0U;
+        for (uint16_t i = 0U; i < u16Now; i++)
+        {
+            acLine[o++] = acHex[pu8Data[i] >> 4];
+            acLine[o++] = acHex[pu8Data[i] & 0x0FU];
+        }
+        acLine[o] = '\0';
+        _DBG_("\r\n@FR#%s\r\n", acLine);
+        pu8Data += u16Now;
+        u16Len  -= u16Now;
+    }
+}
+#endif /* FR9_LINK_ON_DEBUG_UART */
+
+/* One received byte for the RX task: USART1 first, then - in the bench build -
+ * whatever the simulated fr9 queued. */
+static bool FARMRANGER_bReadByte(uint8_t *pu8Byte)
+{
+    if (UART_bReadByte(&farmranger.UartHandle, pu8Byte))
+        return true;
+#ifdef FR9_LINK_ON_DEBUG_UART
+    return FARMRANGER_bSimReadByte(pu8Byte);
+#else
+    return false;
+#endif
+}
+
+/* Send to the fr9: USART1 always, and the debug UART as well in the bench
+ * build. bBinary picks the hex framing for the AT+BLOG payload. */
+static void FARMRANGER_vTx(const uint8_t *pu8Data, uint16_t u16Len, bool bBinary)
+{
+    HAL_UART_vTxPutBuffer(&farmranger.UartHandle, pu8Data, u16Len);
+#ifdef FR9_LINK_ON_DEBUG_UART
+    FARMRANGER_vSimTx(pu8Data, u16Len, bBinary);
+#else
+    (void)bBinary;
+#endif
+}
 
 /* --------------------------------------------------------------------------
  * FARMRANGER_vInit
@@ -206,7 +356,7 @@ void FARMRANGER_vRxTask(void *parameters)
         osThreadFlagsWait(FR_RX_FLAG, osFlagsWaitAny, osWaitForever);
 
         /* Drain all available bytes from the ring buffer */
-        while (UART_bReadByte(&farmranger.UartHandle, &byte))
+        while (FARMRANGER_bReadByte(&byte))
         {
             /* Raw block capture (OTA pull): bytes bypass the line path. */
             if (u16CaptureIdx < u16CaptureLen)
@@ -256,6 +406,10 @@ void FARMRANGER_vNotifyOnRX(void)
  * -------------------------------------------------------------------------- */
 static void FARMRANGER_vWakeLineLow(void)
 {
+#ifdef FR9_LINK_ON_DEBUG_UART
+    if (bFrWakeHigh)
+        _DBG_("\r\n@FR-\r\n");
+#endif
     FR_DRIVER_vIntDisable();
     bFrWakeHigh         = false;
     u32FrWakeLowTick    = osKernelGetTickCount();
@@ -309,6 +463,10 @@ bool FARMRANGER_bDeviceOn(void)
     }
     FR_DRIVER_vIntEnable();
     bFrWakeHigh = true;
+#ifdef FR9_LINK_ON_DEBUG_UART
+    /* The simulated fr9's cue to answer RDY, as the PA0 edge is the real one's. */
+    _DBG_("\r\n@FR+\r\n");
+#endif
 
     /* Assume no binary support until the ready line says otherwise, so a
      * handshake that fails or an fr9 that is swapped out between sessions can
@@ -425,9 +583,8 @@ static void FARMRANGER_vATHandlerTask(void *args)
 
         if (req.cmd && strlen(req.cmd) > 0)
         {
-            HAL_UART_vTxPutBuffer(&farmranger.UartHandle,
-                                  (uint8_t *)req.cmd,
-                                  strlen(req.cmd));
+            FARMRANGER_vTx((const uint8_t *)req.cmd,
+                           (uint16_t)strlen(req.cmd), false);
         }
 
         uint32_t start     = osKernelGetTickCount();
@@ -574,7 +731,15 @@ bool FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
  * that ring overflows and the fr9 never counts the full length (→ "LOG
  * TIMEOUT"). We therefore wait for each chunk to leave the wire and pause
  * briefly, bounding the in-flight data and giving the fr9 time to drain. */
+#ifndef FR9_LINK_ON_DEBUG_UART
 #define FR_LOG_ROW_GAP_MS 10U
+#else
+/* Bench build: each chunk also goes out on the debug UART as ~100 characters
+ * of hex, ~9 ms at 115200 on a line it shares with the debug log. 30 ms keeps
+ * those lines from piling up in the 1 KB DbgLog ring, which drops whole
+ * messages when full - and a dropped chunk fails the upload's CRC. */
+#define FR_LOG_ROW_GAP_MS 30U
+#endif
 
 /* Upper bound (ms) on waiting for one upload chunk to leave the wire. A chunk
  * is at most FR_BLOG_RECS_PER_CHUNK * FR_BLOG_RECORD_BYTES = 48 bytes, ~4 ms
@@ -684,7 +849,7 @@ static void FARMRANGER_vPackRow(uint8_t *rec, const MeshDiscoveredNeighbor_t *n)
  * ring cannot overflow. Returns false on a TX stall. */
 static bool FARMRANGER_bBLogSendChunk(const uint8_t *p, uint16_t n)
 {
-    HAL_UART_vTxPutBuffer(&farmranger.UartHandle, (uint8_t *)p, n);
+    FARMRANGER_vTx(p, n, true);
 
     uint32_t u32TxStart = osKernelGetTickCount();
     while (!HAL_UART_bTxIdle(&farmranger.UartHandle))

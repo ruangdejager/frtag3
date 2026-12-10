@@ -47,17 +47,38 @@
  *
  * ---- Serial number format ----
  *
- * Always written and shown as 8 hex digits, 0xVRNNNNNN:
+ * Always written and shown as 8 hex digits, 0xVRCNNNNN:
  *
  *   V       hardware version, bits 31..28. Units with the same hardware
  *           version run the same code base and can be flashed with the same
  *           image; frtag3 is hardware version 3 (IDENTITY_SERIAL_HW_VERSION).
  *   R       hardware revision within that version, bits 27..24, 1..F. The
  *           Tagskaap V3 RevA boards are revision 1.
- *   NNNNNN  unit number within that revision, bits 23..0, 000001..FFFFFF.
+ *   C       product class, bits 23..20. F is a primary - the radio add-on
+ *           that plugs into the fr9; anything else is a secondary - the
+ *           collar tag. The two roles are one board and one image, told apart
+ *           only by the ROLE_BIT0 strap, but they are different products to
+ *           the people who sell, fit and support them: a radio add-on must
+ *           never carry a number from the tag series, and anyone holding a
+ *           unit or a label can tell which product it is from the third digit.
+ *   NNNNN   unit number, bits 19..0.
  *
- * The first unit ever made is 0x31000001. Revision 0 and unit number 0 are
- * never issued, so 0 can keep meaning "no serial" everywhere it is reported.
+ * So the two products count separately within one revision:
+ *
+ *   secondary (tag)       0xVR000001 .. 0xVREFFFFF  - C is simply the top digit
+ *                         of the unit number, 000001..EFFFFF; the first tag
+ *                         ever made is 0x31000001.
+ *   primary (radio add-on) 0xVRF00001 .. 0xVRFFFFFF - unit number 00001..FFFFF;
+ *                         the first primary is 0x31F00001.
+ *
+ * Revision 0 and unit number 0 are never issued, so 0 can keep meaning "no
+ * serial" everywhere it is reported.
+ *
+ * The class is checked against the board's own role (ROLE_BIT0, read once at
+ * boot by DEVICE_DISCOVERY_vConfigDeviceRole) when a serial is written: a
+ * primary refuses a tag serial and a secondary refuses a primary serial
+ * (IDENTITY_SET_WRONG_ROLE). production/provision_tag.ps1 allocates from the
+ * matching series, but the station is not the only way to send kernel 'N'.
  *
  * The format is enforced only when a serial is written (IDENTITY_eSetSerial,
  * so kernel 'N' refuses anything else). Reading accepts any CRC-valid record
@@ -66,7 +87,10 @@
  * write-once storage is there to prevent. Firmware does not check the
  * revision against the board it runs on: within one hardware version every
  * revision runs this same image, so the firmware cannot tell revisions apart
- * and has no business refusing one.
+ * and has no business refusing one. The class, unlike the revision, is
+ * something the firmware can see (the role strap), which is why it alone is
+ * checked against the board - and again only on write: a unit serialised
+ * before the class digit existed still reads its serial.
  */
 
 #ifndef SETTINGS_IDENTITY_CONFIG_H_
@@ -97,7 +121,11 @@
 #define IDENTITY_SERIAL_VER_SHIFT   28U
 #define IDENTITY_SERIAL_REV_SHIFT   24U
 #define IDENTITY_SERIAL_NIBBLE_MASK 0xFUL
-#define IDENTITY_SERIAL_UNIT_MASK   0x00FFFFFFUL
-#define IDENTITY_SERIAL_FIRST       0x31000001UL        /* version 3, revision 1, unit 1 */
+#define IDENTITY_SERIAL_CLASS_SHIFT 20U
+#define IDENTITY_SERIAL_UNIT_MASK   0x00FFFFFFUL        /* secondary unit number, class digit included */
+#define IDENTITY_SERIAL_PRIMARY_UNIT_MASK 0x000FFFFFUL  /* primary unit number, below the class digit */
+#define IDENTITY_SERIAL_CLASS_PRIMARY 0xFUL             /* class digit of a primary (radio add-on) */
+#define IDENTITY_SERIAL_FIRST       0x31000001UL        /* version 3, revision 1, first secondary */
+#define IDENTITY_SERIAL_FIRST_PRIMARY 0x31F00001UL      /* version 3, revision 1, first primary */
 
 #endif /* SETTINGS_IDENTITY_CONFIG_H_ */

@@ -161,6 +161,32 @@ void DBGLOG_vPut(uint8_t dest, const char *format, ...)
 
 /* -------------------------------------------------------------------------- */
 
+bool DBGLOG_bWaitForRoom(uint16_t u16Bytes, uint32_t u32TimeoutMs)
+{
+    if (__get_IPSR() != 0U)  return false;
+    if (xConsumer == NULL)   return false;
+
+    /* +2: the [dest][len] frame header. Head and tail are read without the
+     * mutex - each is one aligned 16-bit volatile, and a stale value only
+     * makes this wait a poll longer or let one line through that the push
+     * then counts as dropped, exactly as without the wait. */
+    const uint16_t u16Need = (uint16_t)(((u16Bytes > DBGLOG_MSG_MAX) ? DBGLOG_MSG_MAX : u16Bytes) + 2U);
+    uint32_t u32Waited = 0U;
+    for (;;)
+    {
+        uint16_t u16Used = (uint16_t)((u16Head - u16Tail) & DBGLOG_RING_MASK);
+        if ((uint16_t)(DBGLOG_RING_SIZE - 1U - u16Used) >= u16Need)
+            return true;
+        if (u32Waited >= u32TimeoutMs)
+            return false;
+        osThreadFlagsSet(xConsumer, DBGLOG_WAKE_FLAG);
+        osDelay(2U);
+        u32Waited += 2U;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+
 /* See DBGLOG_vMuteVerboseUart. */
 static volatile bool bVerboseUartMuted = false;
 

@@ -89,6 +89,17 @@ void DBGLOG_vRequestEraseAll(void);
  * _DBG_ - which keeps the DbgLog consumer the only writer of the UART. */
 void DBGLOG_vMuteVerboseUart(bool bMute);
 
+/* Wait, up to u32TimeoutMs, until the ring has room for a message of
+ * u16Bytes, so a producer that emits a deliberate burst can pace itself to
+ * the consumer instead of having the tail of the burst dropped. True when the
+ * room is there; false on timeout, from an ISR or before DBGLOG_vInit (the
+ * caller then just puts the line and lets the drop counter record it).
+ * Blocks the calling task with osDelay: only for task-context producers of
+ * operator output, never on a hot path. Added 2026-12-10 for the kernel's
+ * '?' help, ~30 lines in one go, whose second half the 1 KB ring dropped on
+ * the first V3 RevA primary ("[12 log lines dropped - ring full]"). */
+bool DBGLOG_bWaitForRoom(uint16_t u16Bytes, uint32_t u32TimeoutMs);
+
 /* Compatibility wrappers (UART-only / flash-only). */
 void DBGLOG_vPutDebug(const char *format, ...);
 void DBGLOG_vPutLog(const char *format, ...);

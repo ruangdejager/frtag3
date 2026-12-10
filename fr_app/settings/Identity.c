@@ -21,7 +21,8 @@
  * validates against this die's UID.
  *
  * Write rule. Only IDENTITY_eSetSerial writes, only to the next free slot, and
- * only when the caller names this unit's full radio id. Replacing a different
+ * only when the caller names this unit's full radio id and the serial's class
+ * digit matches the board's role strap. Replacing a different
  * serial needs bCorrection; writing the serial that is already there costs no
  * OTP at all.
  */
@@ -200,9 +201,17 @@ bool IDENTITY_bSerialFormatOk(uint32_t u32Serial)
 {
     const uint32_t u32Ver  = (u32Serial >> IDENTITY_SERIAL_VER_SHIFT) & IDENTITY_SERIAL_NIBBLE_MASK;
     const uint32_t u32Rev  = (u32Serial >> IDENTITY_SERIAL_REV_SHIFT) & IDENTITY_SERIAL_NIBBLE_MASK;
-    const uint32_t u32Unit = u32Serial & IDENTITY_SERIAL_UNIT_MASK;
+    const uint32_t u32Unit = IDENTITY_bSerialIsPrimary(u32Serial)
+                             ? (u32Serial & IDENTITY_SERIAL_PRIMARY_UNIT_MASK)
+                             : (u32Serial & IDENTITY_SERIAL_UNIT_MASK);
 
     return (u32Ver == IDENTITY_SERIAL_HW_VERSION) && (u32Rev != 0U) && (u32Unit != 0U);
+}
+
+bool IDENTITY_bSerialIsPrimary(uint32_t u32Serial)
+{
+    return ((u32Serial >> IDENTITY_SERIAL_CLASS_SHIFT) & IDENTITY_SERIAL_NIBBLE_MASK)
+           == IDENTITY_SERIAL_CLASS_PRIMARY;
 }
 
 void IDENTITY_vGetStatus(Identity_Status_t *ptStatus)
@@ -217,6 +226,15 @@ Identity_SetResult_e IDENTITY_eSetSerial(uint32_t u32Serial, uint32_t u32RadioId
      * Identity_Config.h for why reading stays lenient. */
     if (!IDENTITY_bSerialFormatOk(u32Serial))
         return IDENTITY_SET_BAD_SERIAL;
+
+    /* A radio add-on must never carry a tag serial, nor a tag an add-on one.
+     * The role is the strap read at boot; UNKNOWN (never read) matches
+     * neither, so nothing is written on a board whose role is not known. */
+    const DeviceRole_e eRole = IDENTITY_DRIVER_eGetDeviceRole();
+    const bool bWantPrimary  = IDENTITY_bSerialIsPrimary(u32Serial);
+    if (!((bWantPrimary  && (eRole == DEVICE_ROLE_PRIMARY)) ||
+          (!bWantPrimary && (eRole == DEVICE_ROLE_SECONDARY))))
+        return IDENTITY_SET_WRONG_ROLE;
 
     /* Full 32-bit id, exact match - deliberately not LORARADIO_bIsOwnId, which
      * accepts the 16-bit form that two units can share. */
@@ -290,7 +308,8 @@ const char *IDENTITY_pcSetResultText(Identity_SetResult_e eResult)
     {
         case IDENTITY_SET_OK:          return "written";
         case IDENTITY_SET_SAME:        return "already set to this serial";
-        case IDENTITY_SET_BAD_SERIAL:  return "serial must be 3Rnnnnnn hex: hardware version 3, revision 1-F, unit 000001-FFFFFF";
+        case IDENTITY_SET_BAD_SERIAL:  return "serial must be 3Rnnnnnn hex: hardware version 3, revision 1-F, unit 000001-EFFFFF (secondary) or F00001-FFFFFF (primary)";
+        case IDENTITY_SET_WRONG_ROLE:  return "serial is for the other role: a primary takes 3RFnnnnn, a secondary 3R000001-3REFFFFF";
         case IDENTITY_SET_WRONG_UNIT:  return "radio id does not match this unit";
         case IDENTITY_SET_ALREADY_SET: return "a different serial is set - add 'fix' to replace it";
         case IDENTITY_SET_OTP_FULL:    return "no free OTP slot left";

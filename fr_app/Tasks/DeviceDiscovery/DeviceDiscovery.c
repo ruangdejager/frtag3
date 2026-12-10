@@ -291,8 +291,20 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
          * on the fr9.)
          *
          * The scheduler is already gated, so this only catches a wake whose
-         * flag was set just before the test was entered. */
-        if (RADIOTESTMODE_bActive())
+         * flag was set just before the test was entered.
+         *
+         * Never a kernel wake: that is how a test ENDS on a primary - "Q"
+         * over the UART opens a session, which raises the kernel bit, and the
+         * line is then dispatched. Skipped here, the pass released its lock
+         * with the session still open; "Q" then released the test's own lock,
+         * the count reached zero and the MCU went into STOP2 mid-line with the
+         * session open and the debug UART parked - deaf to the operator until
+         * the next scheduled wake. Seen on the first V3 RevA primary
+         * (2026-12-10). The kernel branch below holds this pass's lock for the
+         * whole session instead, and a session's radio work is safe while the
+         * test runs: the test's keep-awake keeps the session tail from deep-
+         * sleeping the radio under it. */
+        if (!bKernelWakeup && RADIOTESTMODE_bActive())
         {
             DBG_LOG("DeviceDiscovery: radio test active - skipping campaign\r\n");
             SYSTEM_vSleepLockRelease();
@@ -1566,7 +1578,7 @@ static void DEVICE_DISCOVERY_vCheckWakeupScheduleTask(void *pvParameters)
                 HAL_UART_vInit();
                 DEBUG_vInit();
 
-                DBG_LOG("DeviceDiscovery: Solar activation (%u mV) — exiting ProductionSleep\r\n",
+                DBG_LOG("DeviceDiscovery: Solar activation (%u mV) - exiting ProductionSleep\r\n",
                     SOLAR_u16GetVSolarMV());
 
                 /* Fire a GPS fix immediately on takeoff, not just at the next
@@ -1624,8 +1636,35 @@ static void DEVICE_DISCOVERY_vCheckWakeupScheduleTask(void *pvParameters)
              * a discovery campaign without a fresh fix attempt. */
             if (POWER_tGetState() & (POWER_CLASS_NORMAL | POWER_CLASS_LOW))
             {
-                /* No sleep lock here: the AppTask takes its own when it picks
-                 * the wake up (see the top of DEVICE_DISCOVERY_vAppTask). */
+                /* A sleep lock held for exactly this preparation, released
+                 * once the wake has been handed to the AppTask below. The
+                 * AppTask still takes its own lock for the campaign (see the
+                 * top of DEVICE_DISCOVERY_vAppTask); this one only covers the
+                 * gap before it does.
+                 *
+                 * Without it the debug UART was dead for every scheduled
+                 * campaign. LORARADIO_vWakeUp() below ends in
+                 * LORARADIO_DRIVER_vEnterRxMode(), which does osDelay(5); with
+                 * the AppTask still blocked on its event flags nothing else is
+                 * ready, the idle task enters STOP2 (it has no minimum-idle
+                 * floor), and that STOP2 parks PA2/PA3 analog and wipes USART2
+                 * - straight after HAL_UART_vInit()/DEBUG_vInit() had restored
+                 * them. The AppTask then holds its lock for the whole campaign,
+                 * so nothing re-armed the UART until the next boot. Found on
+                 * the first V3 RevA primary (2026-12-10) with the fr9 simulated
+                 * on the debug UART (FR9_LINK_ON_DEBUG_UART): every campaign
+                 * after the boot one logged "RDY not received", and SWD reads
+                 * mid-campaign showed USART2 CR1 = BRR = 0 and PA2/PA3 in
+                 * analog mode. The real fr9 link (USART1) was unaffected, as
+                 * its session reconfigures it under the AppTask's lock.
+                 *
+                 * Acquired and released in the same pass, so it cannot leak a
+                 * count the way the old trigger-side locks did. Releasing
+                 * before the AppTask acquires leaves no STOP2 window either:
+                 * the flag set below has already made the AppTask ready, and
+                 * STOP2 is only entered from the idle task. */
+                SYSTEM_vSleepLockAcquire();
+
                 if (eDeviceRole == DEVICE_ROLE_PRIMARY)
                     FARMRANGER_vUartOnWake();
 
@@ -1653,6 +1692,7 @@ static void DEVICE_DISCOVERY_vCheckWakeupScheduleTask(void *pvParameters)
 
                 osEventFlagsSet(xDiscoveryEventFlags, DISCOVERY_WAKEUP_BIT);
 
+                SYSTEM_vSleepLockRelease();
             }
         }
 
@@ -1889,7 +1929,7 @@ void DEVICE_DISCOVERY_vTriggerKernelWakeup(void)
         /* Swap the STOP2-indicator LED back to red now that we're no
          * longer in ProductionSleep — see HAL_SYSTEM_vSetSleepIndicatorLed. */
         HAL_SYSTEM_vSetSleepIndicatorLed(HAL_SYSTEM_SLEEP_LED_RED);
-        DBG_LOG("DeviceDiscovery: Kernel wakeup — exiting %s\r\n",
+        DBG_LOG("DeviceDiscovery: Kernel wakeup - exiting %s\r\n",
                 bWasSolarSleep ? "SolarSleep" : "ProductionSleep");
 
         /* Same rationale as the solar wake path: get the RTC corrected as
@@ -1939,7 +1979,7 @@ void DEVICE_DISCOVERY_vTriggerKernelWakeup(void)
 bool DEVICE_DISCOVERY_bPresenceAllowed(void)
 {
     /* Production sleep is the shelf / shipping state: a unit in a box must not
-     * spend ~40 uA announcing itself. A low or recovering battery likewise
+     * spend ~20 uA announcing itself. A low or recovering battery likewise
      * keeps it for the schedule. A primary has no power-class manager and
      * reports whatever POWER_vInit left, which is NORMAL. */
     return !bAppTaskBusy &&

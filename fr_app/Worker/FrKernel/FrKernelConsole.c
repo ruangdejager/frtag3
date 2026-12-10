@@ -21,7 +21,7 @@
  *              locally. Every bulk command is sent three times (tags dedupe).
  *   c off      stop connecting / forget the connection (tags time out).
  *   scan       keep listing tags until "scan off": every tag whose presence
- *              beacon is heard (an idle tag beacons every 10-20 s, see
+ *              beacon is heard (an idle tag beacons every 20-40 s, see
  *              FRKERNEL_PRESENCE_MIN_MS), and every tag that was just shaken
  *              or is connected (asked with a SCAN frame every few seconds).
  *              Each tag is numbered once, in the order it first appears,
@@ -183,8 +183,14 @@ static void CON_vTask(void *arg);
 /* Output                                                                     */
 /* -------------------------------------------------------------------------- */
 
+/* Wait for room in the DbgLog ring first, as FRKERNEL_vUartPutLine does on the
+ * tag: the help prints ~40 lines in one go, faster than the 115200 baud UART
+ * drains them, and the ring dropped the tail ("[24 log lines dropped - ring
+ * full]" on the first console rig, 2026-12-10). Bounded, and a no-op from an
+ * ISR, so a stuck UART only brings the drop back. */
 static void CON_vPut(const char *pcText)
 {
+    (void)DBGLOG_bWaitForRoom((uint16_t)strlen(pcText), 200U);
     _DBG_("%s", pcText);
 }
 
@@ -266,7 +272,7 @@ static void CON_vHelp(void)
         "  scan off   stop scanning\r\n",
         "  dbg        toggle this console's own debug output\r\n",
         "A tag listens for a connect ~30 ms after each presence beacon\r\n",
-        "(every 10-20 s while idle), 2 min after its shake sequence, and\r\n",
+        "(every 20-40 s while idle), 2 min after its shake sequence, and\r\n",
         "for the first 5 s of each discovery wake.\r\n\r\n",
     };
     for (size_t i = 0U; i < (sizeof(apcLines) / sizeof(apcLines[0])); i++)
@@ -381,7 +387,7 @@ static void CON_vScanCmd(const char *pcArg)
 
     s_bScanning        = true;
     s_u32NextScanQuery = osKernelGetTickCount();   /* first query now */
-    CON_vPut("scanning - beaconing tags (every 10-20 s), shaken and connected\r\n"
+    CON_vPut("scanning - beaconing tags (every 20-40 s), shaken and connected\r\n"
              "tags are listed as they appear; 'c <n>' connects, 'scan off' stops\r\n");
 }
 
@@ -436,7 +442,7 @@ static void CON_vConnectCmd(const char *pcArg)
         CON_vStartConnecting(s_au32ScanIds[ulN - 1UL], !bByBeacon);
         if (bByBeacon)
             _DBG_("connecting to %08" PRIX32 " [%lu] - waiting for its next beacon"
-                  " (10-20 s)...\r\n", s_u32Target, ulN);
+                  " (20-40 s)...\r\n", s_u32Target, ulN);
         else
             _DBG_("connecting to %08" PRIX32 " [%lu]...\r\n", s_u32Target, ulN);
         return;

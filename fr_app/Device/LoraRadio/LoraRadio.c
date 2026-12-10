@@ -495,7 +495,7 @@ void LORARADIO_vRadioTask(void *arg)
                         bTxInProgress = false;
                         continue;
                     }
-                    DBG_LOG("Loraradio: TX REQ abort — carrier busy\r\n");
+                    DBG_LOG("Loraradio: TX REQ abort - carrier busy\r\n");
                     LORARADIO_DRIVER_vEnterRxMode(0);
                     bTxInProgress = false;
                     continue;

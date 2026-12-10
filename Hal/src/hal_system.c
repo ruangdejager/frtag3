@@ -10,6 +10,7 @@
 #include "hal_spi.h"
 #include "hal_adc.h"
 #include "hal_rtc.h"
+#include "stm32wlxx_ll_usart.h"   /* debug UART TX-idle test before STOP2 */
 #include "tag_hal.h"
 #include "dbg_log.h"
 #include "init.h"
@@ -18,6 +19,11 @@
 #include "DeviceDiscovery.h"
 
 #define MS_PER_DAY   86400000U
+
+/* Most slept time one STOP2 may book into the FreeRTOS tick (see
+ * vPortSuppressTicksAndSleep). The 1 Hz RTC heartbeat ends every STOP2, so a
+ * real sleep is <= ~1 s; this only bounds a corrupt RTC read. */
+#define HAL_SYSTEM_SLEEP_BOOK_MAX_MS   5000U
 
 static volatile uint32_t gSleepLockCount = 0;
 
@@ -264,6 +270,11 @@ void HAL_SYSTEM_vEnterStop2(void)
 
     SystemClock_Config();
 
+    /* The calendar shadows still hold the time we went to sleep at; refresh
+     * them before anyone reads the RTC - the caller's elapsed-time read in
+     * vPortSuppressTicksAndSleep first of all. See HAL_RTC_vResyncShadowAfterStop. */
+    HAL_RTC_vResyncShadowAfterStop();
+
     /* Restore after STOP2.  Called with interrupts still masked (cpsid i in
      * vPortSuppressTicksAndSleep) so there is no race with any task.
      *
@@ -320,6 +331,32 @@ void HAL_SYSTEM_vEnterStop2(void)
 }
 
 /* --------------------------------------------------------------------------
+ * HAL_SYSTEM_bDebugUartTxBusy
+ * True while the debug UART still has bytes to send: its TX interrupt is
+ * armed (the driver's ring is not empty - the ISR disarms it once the ring
+ * runs dry) or the last byte is still in the shift register (TC clear).
+ * Read straight from the USART, so Hal needs nothing from the Debug service.
+ * A USART that is unclocked or disabled (wiped by an earlier STOP2) has
+ * nothing in flight.
+ *
+ * STOP2 entry waits for it. STOP2 parks PA2 analog and clears USART2, so a
+ * line the DbgLog consumer had only half sent lost its tail (and a junk byte
+ * where the pin was cut), and the next wake's DEBUG_vInit() reset the ring.
+ * Seen on the first V3 RevA primary (2026-12-10): the last line before a
+ * sleep-lock release ended "...radio test active - ski" + 0xFE. The wait is
+ * the drain time of what is queued - ~90 ms for a full 1 KB DbgLog ring at
+ * 115200 baud - spent on the light (WFI) path, and only when something was
+ * logged.
+ * -------------------------------------------------------------------------- */
+static bool HAL_SYSTEM_bDebugUartTxBusy(void)
+{
+    if (!__HAL_RCC_USART2_IS_CLK_ENABLED() || !LL_USART_IsEnabled(BSP_DEBUG_USART_INSTANCE))
+        return false;
+    return LL_USART_IsEnabledIT_TXE(BSP_DEBUG_USART_INSTANCE) ||
+           !LL_USART_IsActiveFlag_TC(BSP_DEBUG_USART_INSTANCE);
+}
+
+/* --------------------------------------------------------------------------
  * vPortSuppressTicksAndSleep
  * Custom tickless-idle hook overriding the weak ARM_CM3 port implementation.
  *
@@ -354,7 +391,8 @@ void vPortSuppressTicksAndSleep(TickType_t xExpectedIdleTime)
     }
 
     bool bDeep = INIT_bIsSleepReady()
-              && (gSleepLockCount == 0U);
+              && (gSleepLockCount == 0U)
+              && !HAL_SYSTEM_bDebugUartTxBusy();
 
     if (bDeep)
     {
@@ -370,15 +408,41 @@ void vPortSuppressTicksAndSleep(TickType_t xExpectedIdleTime)
                             ? (u32T1 - u32T0)
                             : (MS_PER_DAY - u32T0 + u32T1);   /* midnight wrap */
 
-        /* Never step past the next scheduled FreeRTOS event. */
-        if (u32Elapsed > (uint32_t)xExpectedIdleTime)
-            u32Elapsed = (uint32_t)xExpectedIdleTime;
+        /* Book ALL of the slept time. Nothing wakes STOP2 at
+         * xExpectedIdleTime (SysTick is off and no RTOS wake timer is
+         * programmed), so the core sleeps on to the next heartbeat or IRQ and
+         * u32Elapsed is routinely past the next unblock time. vTaskStepTick()
+         * may only go up to that time (it asserts); the rest goes in as
+         * ordinary tick increments. The idle task calls this hook with the
+         * scheduler suspended, so xTaskIncrementTick() only counts them as
+         * pended ticks, and xTaskResumeAll() unwinds them one by one on the
+         * way out - unblocking every task whose timeout passed, as SysTick
+         * would have.
+         *
+         * This used to clamp u32Elapsed to xExpectedIdleTime and drop the
+         * remainder. With some task blocked on a ~50 ms timeout, every 1 s
+         * heartbeat sleep booked ~50 ticks: RTOS time ran ~20x slow whenever
+         * the device slept. Measured on the first V3 RevA primary
+         * (2026-12-10): 510 ticks per 10 s of RTC time asleep. Every RTOS
+         * timeout that spanned a sleep stretched the same way - the kernel
+         * presence beacon, then due every 10-20 s, went out every few minutes at
+         * best, so a console could not reach a sleeping tag. RTC-driven work
+         * (heartbeat, scheduled wakes, the clock) was unaffected, which is
+         * why it hid. The cap only guards against a corrupt RTC read; a
+         * sleep never legitimately exceeds one heartbeat. */
+        if (u32Elapsed > HAL_SYSTEM_SLEEP_BOOK_MAX_MS)
+            u32Elapsed = HAL_SYSTEM_SLEEP_BOOK_MAX_MS;
+
+        const uint32_t u32StepMax = (xExpectedIdleTime > 0U) ? ((uint32_t)xExpectedIdleTime - 1U) : 0U;
+        const uint32_t u32Step    = (u32Elapsed > u32StepMax) ? u32StepMax : u32Elapsed;
 
         /* Restart the kernel tick cleanly, then book the slept time. */
         SysTick->VAL   = 0U;
         SysTick->CTRL |= SysTick_CTRL_ENABLE_Msk;
 
-        vTaskStepTick((TickType_t)u32Elapsed);
+        vTaskStepTick((TickType_t)u32Step);
+        for (uint32_t u32Rest = u32Elapsed - u32Step; u32Rest > 0U; u32Rest--)
+            (void)xTaskIncrementTick();
 
         __asm volatile("cpsie i" ::: "memory");
     }

@@ -22,6 +22,7 @@
 #define DEVICE_FARMRANGER_FARMRANGER_H_
 
 #include <stdbool.h>
+#include "build_config.h"     /* FR9_LINK_ON_DEBUG_UART */
 #include "hal_uart.h"
 #include "hal_gpio.h"
 #include "hal_bsp.h"
@@ -178,5 +179,14 @@ bool FARMRANGER_bFwGetBlock(uint32_t u32Offset, uint16_t u16Len, uint8_t *pu8Buf
 
 /* Report the transfer outcome to the logger. */
 bool FARMRANGER_bFwReportDone(bool bOk);
+
+#ifdef FR9_LINK_ON_DEBUG_UART
+/* One line of simulated fr9 traffic from the debug UART, with its leading '@'
+ * already removed (see FR9_LINK_ON_DEBUG_UART in build_config.h): "<text>"
+ * arrives as "<text>\r\n", "#<hex>" as the decoded bytes. Ignored while no
+ * session is open (PA0 low), as a real fr9 only talks once woken. Called from
+ * the FrKernel task; the Farmranger RX task consumes it. */
+void FARMRANGER_vSimRxLine(const char *pcLine);
+#endif
 
 #endif /* DEVICE_FARMRANGER_FARMRANGER_H_ */

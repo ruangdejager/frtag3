@@ -105,6 +105,18 @@ void HAL_UART_vInit(void)
      * Configuring in HAL_UART_vEnable() fixes both: only the owning driver
      * calls it, from the task that is about to use the UART, so nothing can
      * race it, and it runs after whatever STOP2 came before. */
+
+    /* Already running: no STOP2 since the last init (the wake paths call
+     * this whether or not the MCU actually slept). LL_USART_Init() would be a
+     * no-op on an enabled USART anyway, but the clock gate at the bottom is
+     * not: it stopped USART2 mid-byte under whatever the DbgLog consumer was
+     * sending, and DEBUG_vInit() then reset the TX ring under it - a cut or
+     * lost line on every wake path that ran while a line was going out
+     * (found reviewing the debug UART on the first V3 RevA boards,
+     * 2026-12-10). */
+    if (__HAL_RCC_USART2_IS_CLK_ENABLED() && LL_USART_IsEnabled(BSP_DEBUG_USART_INSTANCE))
+        return;
+
     __HAL_RCC_USART2_CLK_ENABLE();
 
     /* Debug UART (USART2, PA2/PA3) — debug log and FrKernel console only. The
@@ -286,6 +298,10 @@ void HAL_UART_vEnable(hal_uart_t *drv)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
 
+    /* Sampled before anything below turns the clock on. See the ring clear
+     * at the bottom. */
+    const bool bDebugWasRunning = (drv->uart_id == DEBUG_UART) && HAL_UART_bIsRunning(drv);
+
     switch (drv->uart_id)
     {
         case DEBUG_UART:
@@ -337,7 +353,18 @@ void HAL_UART_vEnable(hal_uart_t *drv)
     }
 
     LL_USART_Enable(drv->usart);
-    HAL_UART_vClearBuffer(drv);
+
+    /* A debug UART that was already running keeps its rings. The wake paths
+     * re-enable it on every wake, slept or not (DEBUG_vInit), and clearing
+     * here zeroed the TX ring under the TX interrupt: the line going out at
+     * that moment lost all but its first few bytes, and the next line was
+     * glued on - the "1971970-01-01 ..." and "1970-01970-01-01 ..." lines at
+     * every boot, scheduled wake and kernel-session open on the first V3 RevA
+     * boards (2026-12-10; the lost line was e.g. "FrKernel: session OPEN").
+     * USART1 keeps the old behaviour: GPS.c relies on this clear at the start
+     * of every session. */
+    if (!bDebugWasRunning)
+        HAL_UART_vClearBuffer(drv);
 }
 
 void HAL_UART_vDisable(hal_uart_t *drv)
@@ -391,6 +418,19 @@ bool HAL_UART_u8TxBufferEmpty(hal_uart_t *drv)
 bool HAL_UART_bTxIdle(hal_uart_t *drv)
 {
     return HAL_UART_u8TxBufferEmpty(drv) && LL_USART_IsActiveFlag_TC(drv->usart);
+}
+
+/* True while this driver's USART is set up, clocked and enabled - i.e. no
+ * STOP2 (which clears the USART's configuration) and no HAL_UART_vDisable()
+ * since it was last brought up. Lets a re-init on a wake path that did not
+ * actually sleep leave a running UART, and the bytes in its TX ring, alone. */
+bool HAL_UART_bIsRunning(hal_uart_t *drv)
+{
+    if (drv->usart == USART2)
+        return __HAL_RCC_USART2_IS_CLK_ENABLED() && LL_USART_IsEnabled(USART2);
+    if (drv->usart == USART1)
+        return __HAL_RCC_USART1_IS_CLK_ENABLED() && LL_USART_IsEnabled(USART1);
+    return false;
 }
 
 bool HAL_UART_vTxPutByte(hal_uart_t *drv, uint8_t data)

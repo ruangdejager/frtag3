@@ -163,6 +163,9 @@ void INIT_vInitialization(void *parameters)
 #ifdef DEBUG_OUTPUT_USB
         " DEBUG_OUTPUT_USB\r\n"
 #endif
+#ifdef FR9_LINK_ON_DEBUG_UART
+        " FR9_LINK_ON_DEBUG_UART\r\n"
+#endif
         "");
     /* Split in three: a DbgLog message is capped at 255 B including its ~24 B
      * prefix, and as one call the whole list silently lost its tail once nine

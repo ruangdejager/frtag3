@@ -49,11 +49,15 @@
  * Cost, estimated from datasheet currents (measure it on the Otii before
  * trusting it): one beacon is ~18 ms of TX at ~20-25 mA, ~30 ms of RX at
  * ~5 mA and a few ms of radio re-init and TCXO start, ~0.6 mC in all. At
- * 10..20 s (15 s on average) that is ~40 uA averaged (~1 mAh a day) - far more
- * than a sleeping tag's floor, so these two numbers are THE power knob of this
- * feature: doubling both halves it. 5..15 s was the first choice, ~60 uA. */
-#define FRKERNEL_PRESENCE_MIN_MS        10000U
-#define FRKERNEL_PRESENCE_MAX_MS        20000U
+ * 20..40 s (30 s on average) that is ~20 uA averaged (~0.5 mAh a day) - far
+ * more than a sleeping tag's floor, so these two numbers are THE power knob of
+ * this feature: doubling both halves it. 5..15 s was the first choice
+ * (~60 uA), then 10..20 s (~40 uA); moved to 20..40 s on 2026-12-10, trading
+ * a slower connect (up to 40 s) for half the beacon cost. Note the 10..20 s
+ * figure was never really paid before that date: RTOS time ran ~20x slow in
+ * STOP2 (see vPortSuppressTicksAndSleep), so beacons went out minutes apart. */
+#define FRKERNEL_PRESENCE_MIN_MS        20000U
+#define FRKERNEL_PRESENCE_MAX_MS        40000U
 
 /* Listen after each beacon. The receiver only has to catch the START of the
  * console's long-preamble CONNECT (stop-on-preamble keeps it receiving to the
@@ -146,7 +150,7 @@
 #define FRKERNEL_CON_SCAN_QUERY_MS      3000U
 
 /* Presence beacons queued from the parser to the console task. A burst of a
- * whole herd's beacons is spread over 10-20 s, so a few slots are plenty; an
+ * whole herd's beacons is spread over 20-40 s, so a few slots are plenty; an
  * overflow only delays a tag's listing to its next beacon. */
 #define FRKERNEL_CON_PRES_QUEUE_LEN     8U
 

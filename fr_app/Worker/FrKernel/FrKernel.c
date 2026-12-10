@@ -103,6 +103,9 @@ void FRKERNEL_vEndSession(const char *pcReason) { (void)pcReason; }
 #ifdef FRKERNEL_INTERFACE_UART
 #  include "Debug.h"
 #endif
+#ifdef FR9_LINK_ON_DEBUG_UART
+#  include "Farmranger.h"      /* FARMRANGER_vSimRxLine: '@' lines            */
+#endif
 
 /* -------------------------------------------------------------------------- */
 
@@ -313,6 +316,12 @@ static void FRKERNEL_vDrainTx(void)
  * are capped at 255 B by DbgLog; every reply and help line is shorter. */
 static void FRKERNEL_vUartPutLine(const char *pcLine)
 {
+    /* Paced to the DbgLog consumer: '?' prints ~30 lines at once, more than
+     * the 1 KB ring holds, and its second half was being dropped. 200 ms is
+     * far longer than the ring takes to drain at 115200 baud (~90 ms), so the
+     * timeout only fires if the consumer is stuck - and then the line goes in
+     * (or is counted as dropped) as before. */
+    (void)DBGLOG_bWaitForRoom((uint16_t)strlen(pcLine), 200U);
     _DBG_("%s", pcLine);
 }
 #endif
@@ -601,8 +610,16 @@ static void FRKERNEL_vRunStress(const FrkCtx_t *pCtx, char *resp, size_t szResp,
     Flash_StressStats_t tStats;
     if (!FLASH_bStressTest(u32Cycles, pfnCb, &tStats))
     {
+        /* 'p' only programs the reference page in a build with the
+         * destructive self-test; telling the operator to run it in any other
+         * build sent them round in a circle (seen 2026-12-10). */
+#ifdef ENABLE_FLASH_SELFTEST_DESTRUCTIVE
         FRKERNEL_vReply(pCtx, "flash stress: reference page not programmed - "
                               "run 'p' (flash self-test) first\r\n");
+#else
+        FRKERNEL_vReply(pCtx, "flash stress: reference page not programmed - needs a build "
+                              "with ENABLE_FLASH_SELFTEST_DESTRUCTIVE, then 'p'\r\n");
+#endif
         return;
     }
 
@@ -853,6 +870,10 @@ static void FRKERNEL_vDispatch(const FrkCtx_t *pCtx, char cLetter, const char *p
          * Identity_Config.h). Exactly 8, so a decimal number typed by habit -
          * the old format was decimal - is refused rather than read as hex.
          *
+         * The third digit is the product class and must match this board's
+         * role strap: F on a primary (radio add-on, 3RFnnnnn), anything else
+         * on a secondary (tag). IDENTITY_eSetSerial refuses the other series.
+         *
          * The radio id is required, not optional, and must be the full 8-digit
          * one: it is what stops a production station from serialising the
          * wrong unit when more than one can hear it. The reply echoes all of it
@@ -875,7 +896,7 @@ static void FRKERNEL_vDispatch(const FrkCtx_t *pCtx, char cLetter, const char *p
 
         if (!bParsed)
         {
-            FRKERNEL_vReply(pCtx, "usage: N <serial, 8 hex> <radio id> [fix]  e.g. N 31000001 0A3C1A2B\r\n");
+            FRKERNEL_vReply(pCtx, "usage: N <serial, 8 hex> <radio id> [fix]  e.g. N 31000001 0A3C1A2B (primary: N 31F00001 ...)\r\n");
             break;
         }
 
@@ -1530,6 +1551,17 @@ static void FRKERNEL_vServiceUart(void)
                 s_lineBuf[s_lineIdx] = '\0';
                 s_lineIdx = 0U;
 
+#ifdef FR9_LINK_ON_DEBUG_UART
+                /* A simulated fr9's line (build_config.h): hand it to the
+                 * Farmranger driver and leave the session alone - opening
+                 * one would stop the very campaign the fr9 is answering. */
+                if (s_lineBuf[0] == '@')
+                {
+                    FARMRANGER_vSimRxLine(&s_lineBuf[1]);
+                    continue;
+                }
+#endif
+
                 /* The bench UART has no connect window: the operator is
                  * holding the cable, which is consent enough. */
                 if (!s_bActive)
@@ -1540,6 +1572,18 @@ static void FRKERNEL_vServiceUart(void)
                 FrkCtx_t tCtx = { FRKERNEL_XPORT_UART, true, 0U };
                 FRKERNEL_vRunLine(&tCtx, s_lineBuf);
             }
+        }
+        else if ((byte < 0x20U) || (byte > 0x7EU))
+        {
+            /* Not part of any command: every kernel line and every simulated
+             * fr9 line is printable ASCII. Dropped rather than stored because
+             * the debug RX pin is re-armed from analog at each scheduled wake
+             * (it is parked for STOP2), and that edge can clock in one junk
+             * byte with no line end after it. Stored, it sat at the front of
+             * the next line: on the first V3 RevA primary (2026-12-10) the
+             * simulated fr9's "@RDY,B", 41 s later, arrived as "<junk>@RDY,B",
+             * missed the '@' test below, opened a kernel session - which stops
+             * the campaign - and the upload failed for want of RDY. */
         }
         else if (s_lineIdx < (FRKERNEL_LINE_BUF_LEN - 1U))
         {

@@ -7,8 +7,9 @@
  *
  * The serial number is set during production with the kernel command
  * 'N <serial> <radio id>' (see FrKernel.c) and read with 'n'. It is always
- * 8 hex digits, hardware version / revision / unit number - format in
- * Identity_Config.h.
+ * 8 hex digits, hardware version / revision / product class / unit number -
+ * format in Identity_Config.h. Primaries (radio add-on) and secondaries (tag)
+ * draw from separate series: 0x3RFnnnnn and 0x3R000001..0x3REFFFFF.
  */
 
 #ifndef SETTINGS_IDENTITY_H_
@@ -27,6 +28,7 @@ typedef enum {
     IDENTITY_SET_OK = 0,      /* written to OTP and mirrored                  */
     IDENTITY_SET_SAME,        /* already this serial; mirror refreshed only   */
     IDENTITY_SET_BAD_SERIAL,  /* not 0x3Rnnnnnn, see Identity_Config.h        */
+    IDENTITY_SET_WRONG_ROLE,  /* class digit is not this board's role         */
     IDENTITY_SET_WRONG_UNIT,  /* radio id given is not this unit's            */
     IDENTITY_SET_ALREADY_SET, /* a different serial is in OTP; needs "fix"    */
     IDENTITY_SET_OTP_FULL,    /* no free OTP slot left                        */
@@ -50,8 +52,14 @@ void IDENTITY_vInit(void);
 uint32_t IDENTITY_u32GetSerial(void);
 
 /* True when u32Serial may be written on this code base: hardware version
- * IDENTITY_SERIAL_HW_VERSION, revision 1..F, unit number 1..0xFFFFFF. */
+ * IDENTITY_SERIAL_HW_VERSION, revision 1..F, and a non-zero unit number in its
+ * class (secondary 1..0xEFFFFF, primary 1..0xFFFFF). Says nothing about which
+ * role the serial is for - see IDENTITY_bSerialIsPrimary. */
 bool IDENTITY_bSerialFormatOk(uint32_t u32Serial);
+
+/* True when u32Serial is from the primary (radio add-on) series: class digit
+ * IDENTITY_SERIAL_CLASS_PRIMARY. Any other class is a secondary (tag). */
+bool IDENTITY_bSerialIsPrimary(uint32_t u32Serial);
 
 void IDENTITY_vGetStatus(Identity_Status_t *ptStatus);
 
@@ -59,8 +67,9 @@ void IDENTITY_vGetStatus(Identity_Status_t *ptStatus);
  *
  * u32RadioId must be this unit's full 32-bit radio id: a production station
  * talking to several units on one bench (or one radio channel) cannot then
- * stamp the wrong one. bCorrection must be true to replace a different serial
- * that is already in OTP; without it that is refused.
+ * stamp the wrong one. The serial's class must match the board's role strap
+ * (IDENTITY_SET_WRONG_ROLE otherwise). bCorrection must be true to replace a
+ * different serial that is already in OTP; without it that is refused.
  *
  * Call from one task at a time (the kernel task). */
 Identity_SetResult_e IDENTITY_eSetSerial(uint32_t u32Serial, uint32_t u32RadioId, bool bCorrection);
