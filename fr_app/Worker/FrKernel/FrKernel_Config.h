@@ -100,6 +100,17 @@
 #define FRKERNEL_LINE_BUF_LEN           32U
 #define FRKERNEL_RESP_BUF_LEN          256U
 
+/* Longest the status line ('i', and the reply to a single CONNECT) waits on a
+ * secondary for the battery and solar workers' first samples. The production
+ * station sends 'i' within milliseconds of boot, before either has sampled,
+ * so the line read bat=0mV sol=0mV on a tag the production test a moment
+ * later measured at 3830 mV (31000001, 2026-12-11). The battery's first
+ * sample is requested by BAT_vInit and takes ~45 ms (bias settle plus two
+ * conversions); solar's comes on its first heartbeat, up to ~1 s after
+ * SOLAR_vInit. 1500 ms covers both with margin, and is only ever spent in
+ * the first seconds after a boot - after that both flags are set for good. */
+#define FRKERNEL_STATUS_SAMPLE_WAIT_MS 1500U
+
 /* ---- Tag: log stream ---------------------------------------------------- */
 
 /* Longest a stream frame may wait for room in the radio TX queue. When it

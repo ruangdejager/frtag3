@@ -268,12 +268,16 @@ $SLEEP_MEASURE_MS     = 5000
 # in ten holds a wake and the median slice sits on the floor.
 $SLEEP_FLOOR_SLICE_S  = 0.1
 # A slice averaging more than this holds a pulse, not a heartbeat wake, and
-# is cut out of the sleep average and peak (Measure-Sleep). A heartbeat wake
-# is ~7.5 uC (31F00001: 9.83 uA average over a 2.4 uA floor), at most ~75 uA
-# over one slice; the pulse that prompted this (31F00001 run 5, 2026-12-11)
-# lifted the 5 s average to 172 uA with a 24.5 mA peak, ~800 uC, several mA
-# over its slices. 500 uA sits well clear of both.
-$SLEEP_PULSE_SLICE_UA = 500
+# is cut out of the sleep average and peak (Measure-Sleep). Heartbeat wakes
+# differ by role: a primary's is ~7.5 uC, at most ~75 uA over one slice
+# (31F00001: 9.83 uA average over a 2.4 uA floor), but a secondary in
+# production sleep spends ~42 uC per wake (it does more on each wake),
+# 440-461 uA over its slice (31000001, 2026-12-11). The pulse that prompted
+# this (31F00001 run 5, 2026-12-11) lifted the 5 s average to 172 uA with a
+# 24.5 mA peak, ~800 uC, several mA over its slices. The first threshold,
+# 500 uA, sat just above the secondary's wakes; 2000 uA clears them by 4x
+# and still catches that pulse.
+$SLEEP_PULSE_SLICE_UA = 2000
 # The shortest clean stretch the average is read over once a pulse is cut
 # out. The sleep flash comes every 10 s, so a 5 s window holds at most one
 # and keeps at least ~2.3 s on one side of it.
@@ -979,9 +983,13 @@ function Connect-Kernel {
     $deadline = (Get-Date).AddSeconds($BOOT_WINDOW_S - 2)
     while ((Get-Date) -lt $deadline) {
         Send-Line 'i'
-        $l = Wait-Line '^[0-9A-F]{8} sn=[0-9A-F]{8} (PRIMARY|secondary) fw=v' 1.5
+        # 3 s: on a secondary the firmware holds the line up to 1.5 s after
+        # boot for the first battery and solar samples
+        # (FRKERNEL_STATUS_SAMPLE_WAIT_MS), and a shorter wait here would
+        # send 'i' again while the first answer is still coming.
+        $l = Wait-Line '^[0-9A-F]{8} sn=[0-9A-F]{8} (PRIMARY|secondary) fw=v' 3
         if ($l) {
-            if ($l -notmatch '^([0-9A-F]{8}) sn=([0-9A-F]{8}) (PRIMARY|secondary) fw=v(\S+) bl=v(\S+) bat=(\d+mV|na) sol=(\d+mV|na) state=(\S+)') {
+            if ($l -notmatch '^([0-9A-F]{8}) sn=([0-9A-F]{8}) (PRIMARY|secondary) fw=v(\S+) bl=v(\S+) bat=(\d+mV|na|none) sol=(\d+mV|na|none) state=(\S+)') {
                 Stop-Run "unrecognised status line: $l"
             }
             return [pscustomobject]@{

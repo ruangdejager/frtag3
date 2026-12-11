@@ -675,7 +675,13 @@ static const char *FRKERNEL_pcProdState(void)
  * VBAT comes from the fr9, which measures its own battery - so the 0 mV the
  * idle Battery/SolarPower modules report there is not a reading. Until
  * 2026-12-11 the line printed that 0 mV, and the production station showed
- * "bat 0 mV" for every primary. */
+ * "bat 0 mV" for every primary.
+ *
+ * On a secondary they are real readings. Right after a boot the workers may
+ * not have sampled yet, and their getters then read 0, so the line waits up
+ * to FRKERNEL_STATUS_SAMPLE_WAIT_MS for both first samples. One still
+ * missing after that prints "none" - never a 0 mV that looks like a flat
+ * battery or a dark panel. */
 static void FRKERNEL_vFormatStatus(char *resp, size_t szResp)
 {
     const bool bPrimary = (DEVICE_DISCOVERY_eGetDeviceRole() == DEVICE_ROLE_PRIMARY);
@@ -683,8 +689,21 @@ static void FRKERNEL_vFormatStatus(char *resp, size_t szResp)
     char acSol[8] = "na";
     if (!bPrimary)
     {
-        (void)snprintf(acBat, sizeof(acBat), "%umV", (unsigned)BAT_u16GetVoltage());
-        (void)snprintf(acSol, sizeof(acSol), "%umV", (unsigned)SOLAR_u16GetVSolarMV());
+        for (uint32_t u32Waited = 0U;
+             (u32Waited < FRKERNEL_STATUS_SAMPLE_WAIT_MS) &&
+             !(BAT_bHasValidSample() && SOLAR_bHasValidSample());
+             u32Waited += 10U)
+        {
+            osDelay(10U);
+        }
+        if (BAT_bHasValidSample())
+            (void)snprintf(acBat, sizeof(acBat), "%umV", (unsigned)BAT_u16GetVoltage());
+        else
+            (void)snprintf(acBat, sizeof(acBat), "none");
+        if (SOLAR_bHasValidSample())
+            (void)snprintf(acSol, sizeof(acSol), "%umV", (unsigned)SOLAR_u16GetVSolarMV());
+        else
+            (void)snprintf(acSol, sizeof(acSol), "none");
     }
     (void)snprintf(resp, szResp,
                    "%08" PRIX32 " sn=%08lX %s fw=v%u.%u.%u bl=v%lu bat=%s sol=%s "

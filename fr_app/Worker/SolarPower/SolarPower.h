@@ -12,12 +12,16 @@
 #define WORKER_SOLARPOWER_SOLARPOWER_H_
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "SolarPower_Config.h"
 
 void     SOLAR_vInit(void);
 
 uint16_t SOLAR_u16GetVSolarMV(void);    /* last solar panel voltage, mV          */
+/* True once the first valid sample is in; until then SOLAR_u16GetVSolarMV()
+ * reads 0. Monotonic. Never true on a primary (SOLAR_vInit is not called). */
+bool     SOLAR_bHasValidSample(void);
 
 
 #endif /* WORKER_SOLARPOWER_SOLARPOWER_H_ */

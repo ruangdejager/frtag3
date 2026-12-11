@@ -39,6 +39,11 @@ static osThreadId_t SOLAR_vCheckSampleScheduleTask_handle;
 
 /* ---- Last measured values (mV) ---- */
 static volatile uint16_t u16VsolarLastMV;
+/* True once u16VsolarLastMV holds a real sample. Monotonic, like
+ * BAT_bHasValidSample: a later skipped sample keeps the last good value. Lets
+ * a reader that reports the voltage (the FrKernel status line) tell a dark
+ * panel's 0 mV from "not sampled yet" in the first second after boot. */
+static volatile bool     bVsolarSampled;
 
 /* ---- Forward declarations ---- */
 static void SOLAR_vSampleTask(void *pvParameters);
@@ -157,6 +162,7 @@ static void SOLAR_vSampleTask(void *pvParameters)
         u16VsolarLastMV = (uint16_t)
             (((uint64_t)u16RawVsolar * u16Vdda * SOLAR_VSOLAR_DIV_NUM)
              / ((uint64_t)SOLAR_ADC_FULL_SCALE * SOLAR_VSOLAR_DIV_DEN));
+        bVsolarSampled = true;
 
 #ifdef ENABLE_SOLAR_PERIODIC_LOG
         DBG_LOG("solar: Vsolar=%u mV  Vdda=%u mV\r\n", u16VsolarLastMV, u16Vdda);
@@ -194,5 +200,10 @@ static void SOLAR_vCheckSampleScheduleTask(void *pvParameters)
 uint16_t SOLAR_u16GetVSolarMV(void)
 {
     return u16VsolarLastMV;
+}
+
+bool SOLAR_bHasValidSample(void)
+{
+    return bVsolarSampled;
 }
 
