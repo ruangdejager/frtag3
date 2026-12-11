@@ -46,8 +46,10 @@
 #      the tag stays asleep through resets until its panel or a shake wakes it).
 #      Primary: ends the kernel session ('x') and waits for the board to end
 #      its boot window and sleep. With an Otii, both then measure the SLEEP
-#      CURRENT (SleepEnd_* columns; limit 20 uA secondary, 5 uA primary,
-#      -SleepMaxUA overrides). It is measured only here, after every
+#      CURRENT (SleepEnd_* columns). The limit applies to the floor between
+#      wakes, not the average (20 uA secondary, 5 uA primary, -SleepMaxUA
+#      overrides); the average and peak are logged beside it, see
+#      Measure-Sleep. It is measured only here, after every
 #      peripheral has been through the test, which proves that everything the
 #      test switched on was switched off and de-initialised again. The
 #      ST-LINK must be off the tag for it: the station stops and asks the
@@ -218,7 +220,8 @@ $Here = Split-Path -Parent $PSCommandPath
 
 # Sleep-current limit by role, measured with the ST-LINK unplugged from the
 # tag (see step 6): a secondary in production sleep 20 uA, a primary asleep
-# between scheduled wakes 5 uA. -SleepMaxUA overrides both.
+# between scheduled wakes 5 uA. -SleepMaxUA overrides both. It judges the
+# floor between wakes (Measure-Sleep), not the average.
 if ($SleepMaxUA -le 0) { $SleepMaxUA = $(if ($Role -eq 'primary') { 5 } else { 20 }) }
 if ($Database     -eq '') { $Database     = Join-Path $Here 'provisioned_units.csv' }
 if ($TestLog      -eq '') { $TestLog      = Join-Path $Here 'production_tests.csv' }
@@ -260,6 +263,21 @@ $TTN_PHY_VERSION   = 'RP002_V1_0_1'
 $BOOT_LINE_TIMEOUT_S  = 25    # power-up to the "Identity:" boot line
 $SLEEP_SETTLE_S       = 4     # entering production sleep to a steady current
 $SLEEP_MEASURE_MS     = 5000
+# Slice length for the sleep floor (Measure-Sleep). A sleeping board wakes on
+# the 1 Hz RTC heartbeat for a few ms each time, so at 0.1 s about one slice
+# in ten holds a wake and the median slice sits on the floor.
+$SLEEP_FLOOR_SLICE_S  = 0.1
+# A slice averaging more than this holds a pulse, not a heartbeat wake, and
+# is cut out of the sleep average and peak (Measure-Sleep). A heartbeat wake
+# is ~7.5 uC (31F00001: 9.83 uA average over a 2.4 uA floor), at most ~75 uA
+# over one slice; the pulse that prompted this (31F00001 run 5, 2026-12-11)
+# lifted the 5 s average to 172 uA with a 24.5 mA peak, ~800 uC, several mA
+# over its slices. 500 uA sits well clear of both.
+$SLEEP_PULSE_SLICE_UA = 500
+# The shortest clean stretch the average is read over once a pulse is cut
+# out. The sleep flash comes every 10 s, so a 5 s window holds at most one
+# and keeps at least ~2.3 s on one side of it.
+$SLEEP_MIN_CLEAN_S    = 2
 $ALLON_SETTLE_S       = 2     # "PT hold" to a steady all-on current
 $POWER_OFF_S          = 2     # off time for a power-cycle reset
 
@@ -279,7 +297,7 @@ $script:ChipSerial = $null
 $LogColumns = 'Timestamp', 'Result', 'Serial', 'SerialOnTag', 'RadioId', 'Uid', 'DevEui', 'RunNumber', 'RoleWanted', 'Role',
               'Fw', 'Bl', 'Flashed', 'PT_flash', 'PT_flashdetail', 'PT_acc', 'PT_gps', 'PT_radio', 'PT_nf',
               'PT_bat', 'PT_sol', 'GPS_result', 'GPS_ttff_s', 'GPS_t_s', 'GPS_sv', 'GPS_snr', 'Otii', 'SupplyV', 'SleepStart_uA', 'SleepStartMax_uA', 'AllOn_mA',
-              'AllOnMax_mA', 'SleepEnd_uA', 'SleepEndMax_uA', 'Label', 'Failures', 'Notes', 'Station', 'Operator', 'RunLog'
+              'AllOnMax_mA', 'SleepEnd_uA', 'SleepEndAvg_uA', 'SleepEndMax_uA', 'Label', 'Failures', 'Notes', 'Station', 'Operator', 'RunLog'
 
 if (-not (Test-Path $RunLogDir)) { New-Item -ItemType Directory -Path $RunLogDir | Out-Null }
 $RunStamp = Get-Date
@@ -822,7 +840,14 @@ function Set-OtiiMain([bool] $on) {
 
 # Record the main current for $ms milliseconds. Returns Avg/Min/Max in
 # amperes and the sample count N; $null (and a failure) if not measurable.
-function Measure-Current([int] $ms) {
+# With $floorSliceS > 0 it also returns Floor: the recording is cut into
+# slices of that length, each slice's average is read, and Floor is their
+# median - the level the board sits at between short wakes, which the
+# overall average smears in (see Measure-Sleep). Slices also locate a pulse
+# (any slice averaging over SLEEP_PULSE_SLICE_UA); when one is found, Avg and
+# Max cover only the clean stretch after it (or before it) and RawAvg/RawMax
+# keep the whole window's.
+function Measure-Current([int] $ms, [double] $floorSliceS = 0) {
     $o = $script:Otii
     $p = @{ project_id = $o.ProjectId }
     if ($null -eq (Invoke-Otii 'project_start_recording' $p)) { Add-Fail "Otii could not start a recording ($($o.LastError))"; return $null }
@@ -853,10 +878,76 @@ function Measure-Current([int] $ms) {
         elseif ($null -eq $avg) { $why = 'no average in the statistics' }
         else {
             $result = [pscustomobject]@{
-                Avg = [double]$avg
-                Min = [double](Get-JsonProp $st 'min')
-                Max = [double](Get-JsonProp $st 'max')
-                N   = [int][math]::Round(($last - $from) * $rate)
+                Avg   = [double]$avg
+                Min   = [double](Get-JsonProp $st 'min')
+                Max   = [double](Get-JsonProp $st 'max')
+                N     = [int][math]::Round(($last - $from) * $rate)
+                Floor = $null
+                # Set only when the slices find a pulse: the whole window's
+                # figures, where the pulse began (s into the window), and the
+                # clean stretch Avg/Max were then read over.
+                RawAvg    = $null
+                RawMax    = $null
+                PulseAt   = $null
+                CleanFrom = $null
+                CleanTo   = $null
+            }
+        }
+    }
+    if ($null -ne $result -and $floorSliceS -gt 0) {
+        # Every slice lies inside [from, last], the window already read in
+        # one piece above, so none can reach past the end of the recording.
+        # The last slice takes the remainder rather than leaving a stub.
+        $nSlices = [math]::Max(1, [int][math]::Floor(($last - $from) / $floorSliceS))
+        $avgs = New-Object System.Collections.Generic.List[double]
+        for ($i = 0; $i -lt $nSlices; $i++) {
+            $s0 = $from + $i * $floorSliceS
+            $s1 = $(if ($i -eq $nSlices - 1) { $last } else { $s0 + $floorSliceS })
+            $sst = Invoke-Otii 'recording_get_channel_statistics' @{
+                recording_id = $recId; device_id = $o.DeviceId; channel = 'mc'; from = $s0; to = $s1
+            } 15000
+            $savg = Get-JsonProp $sst 'average'
+            if ($null -eq $savg) { $why = "slice statistics failed ($($o.LastError))"; $result = $null; break }
+            $avgs.Add([double]$savg)
+        }
+        if ($null -ne $result) {
+            $sorted = @($avgs | Sort-Object)
+            $mid = [int][math]::Floor($sorted.Count / 2)
+            $result.Floor = $(if ($sorted.Count % 2) { $sorted[$mid] } else { ($sorted[$mid - 1] + $sorted[$mid]) / 2 })
+            # Every slice into the run log (not the console), to tune
+            # SLEEP_PULSE_SLICE_UA from real boards.
+            Add-Content -Path $RunLog -Value ('{0} slice averages, uA per {1} s: {2}' -f (Get-Date).ToString('HH:mm:ss.fff'),
+                $floorSliceS, ((@($avgs) | ForEach-Object { [math]::Round($_ * 1e6, 1) }) -join ' '))
+
+            # A pulse (see Measure-Sleep): slices far above a heartbeat wake.
+            # The stretch from one slice before the first to one slice after
+            # the last such slice is cut out, as the edges of a pulse spill
+            # into their neighbours, and the average and peak are read again
+            # over the clean stretch after it - or before it, when too little
+            # of the window is left afterwards.
+            $hot = @(for ($i = 0; $i -lt $avgs.Count; $i++) { if ($avgs[$i] -gt $SLEEP_PULSE_SLICE_UA * 1e-6) { $i } })
+            if ($hot.Count -gt 0) {
+                $result.RawAvg  = $result.Avg
+                $result.RawMax  = $result.Max
+                $result.PulseAt = $hot[0] * $floorSliceS
+                $x0 = $from + [math]::Max(0, $hot[0] - 1) * $floorSliceS
+                $x1 = [math]::Min($last, $from + ($hot[-1] + 2) * $floorSliceS)
+                $c0 = $null
+                if (($last - $x1) -ge $SLEEP_MIN_CLEAN_S)    { $c0 = $x1;   $c1 = $last }
+                elseif (($x0 - $from) -ge $SLEEP_MIN_CLEAN_S) { $c0 = $from; $c1 = $x0 }
+                if ($null -ne $c0) {
+                    $cst = Invoke-Otii 'recording_get_channel_statistics' @{
+                        recording_id = $recId; device_id = $o.DeviceId; channel = 'mc'; from = $c0; to = $c1
+                    } 15000
+                    $cavg = Get-JsonProp $cst 'average'
+                    if ($null -eq $cavg) { $why = "clean-stretch statistics failed ($($o.LastError))"; $result = $null }
+                    else {
+                        $result.Avg       = [double]$cavg
+                        $result.Max       = [double](Get-JsonProp $cst 'max')
+                        $result.CleanFrom = $c0 - $from
+                        $result.CleanTo   = $c1 - $from
+                    }
+                }
             }
         }
     }
@@ -890,13 +981,15 @@ function Connect-Kernel {
         Send-Line 'i'
         $l = Wait-Line '^[0-9A-F]{8} sn=[0-9A-F]{8} (PRIMARY|secondary) fw=v' 1.5
         if ($l) {
-            if ($l -notmatch '^([0-9A-F]{8}) sn=([0-9A-F]{8}) (PRIMARY|secondary) fw=v(\S+) bl=v(\S+) bat=(\d+)mV sol=(\d+)mV state=(\S+)') {
+            if ($l -notmatch '^([0-9A-F]{8}) sn=([0-9A-F]{8}) (PRIMARY|secondary) fw=v(\S+) bl=v(\S+) bat=(\d+mV|na) sol=(\d+mV|na) state=(\S+)') {
                 Stop-Run "unrecognised status line: $l"
             }
             return [pscustomobject]@{
                 RadioId = $Matches[1]; Serial = $Matches[2]
                 Role = $Matches[3].ToLower(); Fw = $Matches[4]; Bl = $Matches[5]
-                BatMv = [int]$Matches[6]; SolMv = [int]$Matches[7]; State = $Matches[8]
+                Bat = ($Matches[6] -replace 'mV$', ' mV' -replace '^na$', 'n/a')
+                Sol = ($Matches[7] -replace 'mV$', ' mV' -replace '^na$', 'n/a')
+                State = $Matches[8]
             }
         }
     }
@@ -910,16 +1003,50 @@ function Wait-Boot {
 }
 
 # Let the board settle into sleep, then measure. $label is the test-log
-# column prefix.
+# column prefix: <label>_uA is the floor, the judged value; <label>Avg_uA
+# and <label>Max_uA are the whole window's average and peak.
+#
+# The limit judges the floor, not the average. A sleeping board still wakes
+# from STOP2 on the 1 Hz RTC heartbeat (hal_rtc.c), a few ms at a few mA
+# each, and the average of a 5 s window carries those wakes: the first
+# Otii-measured V3 RevA primary (31F00001, 2026-12-11) averaged 9.83 uA with
+# a 5.8 mA peak over a floor of about 2.4 uA seen on the bench, and failed
+# the 5 uA limit that was written for the floor. The floor is what proves
+# the point of this measurement - a peripheral the test left on (GPS LDO,
+# radio, flash out of deep power-down) lifts it for the whole window - and
+# it does not depend on how many heartbeats happen to land in the window.
+# The median of short slices (SLEEP_FLOOR_SLICE_S) finds it as long as the
+# board sleeps most of each second. The average stays in the log, as the
+# number that sets battery life.
+#
+# A pulse - the sleep-indicator LED flash every 10 s, or any other burst far
+# above a heartbeat wake (SLEEP_PULSE_SLICE_UA) - that lands in the window
+# would dominate the average and peak: 31F00001 run 5 (2026-12-11) read 172
+# uA and 24.5 mA over a 2.39 uA floor. When the slices show one, the average
+# and peak are read again over the clean stretch after it (before it if less
+# than SLEEP_MIN_CLEAN_S is left), and the whole window's figures go to the
+# console and run log beside them. The floor is not affected either way.
 function Measure-Sleep([string] $label) {
     Start-Sleep -Seconds $SLEEP_SETTLE_S
-    $m = Measure-Current $SLEEP_MEASURE_MS
+    $m = Measure-Current $SLEEP_MEASURE_MS $SLEEP_FLOOR_SLICE_S
     if ($null -eq $m) { return }
-    $ua = [math]::Round($m.Avg * 1e6, 2)
-    $script:R["${label}_uA"] = $ua
-    $script:R["${label}Max_uA"] = [math]::Round($m.Max * 1e6, 1)
-    if ($ua -gt $SleepMaxUA) { Add-Fail ("{0} sleep current {1} uA > {2} uA" -f $label, $ua, $SleepMaxUA) }
-    else { Log ("{0} sleep current {1} uA (limit {2})" -f $label, $ua, $SleepMaxUA) 'Green' }
+    $ua    = [math]::Round($m.Floor * 1e6, 2)
+    $avgUa = [math]::Round($m.Avg * 1e6, 2)
+    $maxUa = [math]::Round($m.Max * 1e6, 1)
+    $script:R["${label}_uA"]    = $ua
+    $script:R["${label}Avg_uA"] = $avgUa
+    $script:R["${label}Max_uA"] = $maxUa
+    $detail = 'average {0} uA, peak {1} uA' -f $avgUa, $maxUa
+    if ($null -ne $m.PulseAt) {
+        $raw = 'whole window {0} uA, peak {1} uA' -f [math]::Round($m.RawAvg * 1e6, 2), [math]::Round($m.RawMax * 1e6, 1)
+        if ($null -ne $m.CleanFrom) {
+            $detail += ' (over {0:F1}-{1:F1} s, skipping a pulse at {2:F1} s; {3})' -f $m.CleanFrom, $m.CleanTo, $m.PulseAt, $raw
+        } else {
+            $detail += ' (pulse at {0:F1} s left no {1} s clean stretch - average includes it)' -f $m.PulseAt, $SLEEP_MIN_CLEAN_S
+        }
+    }
+    if ($ua -gt $SleepMaxUA) { Add-Fail ("{0} sleep floor {1} uA > {2} uA ({3})" -f $label, $ua, $SleepMaxUA, $detail) }
+    else { Log ("{0} sleep floor {1} uA (limit {2}), {3}" -f $label, $ua, $SleepMaxUA, $detail) 'Green' }
 }
 
 # Stop for the operator: show what to do at the board, beep, and wait for a
@@ -938,6 +1065,9 @@ function Wait-Operator([string] $msg) {
         [void](Read-Host '  >>> (press Enter)')
     }
     Add-Content -Path $RunLog -Value ('{0} operator continued' -f (Get-Date).ToString('HH:mm:ss.fff'))
+    # Echo the key so the operator sees it was taken: the read itself shows
+    # nothing (NoEcho), and the next step can be silent for several seconds.
+    Write-Host '  >>> Key pressed - continuing.' -ForegroundColor Green
     Write-Host ''
 }
 
@@ -1041,7 +1171,7 @@ function Write-UnitFolder {
         if ($c -in @('Failures', 'Notes', 'RunLog')) { continue }
         if ($R.Contains($c) -and [string]$R[$c] -ne '') { $rep.Add(('{0,-17} {1}' -f $c, $R[$c])) }
     }
-    $rep.Add(('{0,-17} sleep <= {1} uA, all-on {2}..{3} mA, battery +-{4} mV' -f 'Limits', $SleepMaxUA, $AllOnMinMA, $AllOnMaxMA, $BatToleranceMV))
+    $rep.Add(('{0,-17} sleep floor <= {1} uA, all-on {2}..{3} mA, battery +-{4} mV' -f 'Limits', $SleepMaxUA, $AllOnMinMA, $AllOnMaxMA, $BatToleranceMV))
     $rep.Add('')
     $rep.Add('Failures')
     if ($script:Fails.Count -eq 0) { $rep.Add('  none') } else { foreach ($m in $script:Fails) { $rep.Add("  - $m") } }
@@ -1275,7 +1405,7 @@ try {
     Reset-Target
     Wait-Boot
     $st = Connect-Kernel
-    Log ("Tag      {0} {1} fw {2} bl {3} bat {4} mV sol {5} mV" -f $st.RadioId, $st.Role, $st.Fw, $st.Bl, $st.BatMv, $st.SolMv)
+    Log ("Tag      {0} {1} fw {2} bl {3} bat {4} sol {5}" -f $st.RadioId, $st.Role, $st.Fw, $st.Bl, $st.Bat, $st.Sol)
     $R.Role = $st.Role; $R.Fw = $st.Fw; $R.Bl = $st.Bl
     if ($st.Role -ne $Role) { Stop-Run "tag reports role '$($st.Role)' but the station is set up for '$Role' - check the board and -Role" }
     if ($st.RadioId -ne $idText) { Stop-Run "tag reports radio id $($st.RadioId), SWD derived $idText" }
@@ -1450,6 +1580,25 @@ finally {
         # -Force on append: a log started before a column was added keeps its
         # own header, and the new column is dropped from its rows rather than
         # failing the run at its very end.
+        # A log whose header lacks a column this script now writes
+        # (SleepEndAvg_uA, 2026-12-11) is rewritten once with the current
+        # column set, old rows empty in the new columns, so the new column is
+        # kept from then on. Written to a temporary file first, so a failure
+        # leaves the old log as it was.
+        if (Test-Path $TestLog) {
+            $have = @((Get-Content -Path $TestLog -TotalCount 1) -split ',' | ForEach-Object { $_.Trim('"') })
+            if (@($LogColumns | Where-Object { $_ -notin $have }).Count -gt 0) {
+                try {
+                    $tmp = "$TestLog.upgrade"
+                    @(Import-Csv $TestLog) | Select-Object -Property $LogColumns |
+                        Export-Csv -Path $tmp -NoTypeInformation
+                    Move-Item -Path $tmp -Destination $TestLog -Force
+                    Log "Test log header upgraded to the current column set"
+                } catch {
+                    Log "test log header not upgraded ($($_.Exception.Message)) - new columns dropped from this row" 'Yellow'
+                }
+            }
+        }
         $row = [ordered]@{}
         foreach ($c in $LogColumns) { $row[$c] = $(if ($R.Contains($c)) { $R[$c] } else { '' }) }
         [pscustomobject]$row | Export-Csv -Path $TestLog -Append -NoTypeInformation -Force

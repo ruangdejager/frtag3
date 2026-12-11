@@ -668,19 +668,34 @@ static const char *FRKERNEL_pcProdState(void)
  * single CONNECT, so the operator learns what they connected to without
  * spending a command on it. The 96-bit UID is included so that what the radio
  * id was derived from (see LORARADIO_u32GetUniqueId) is on record, and so two
- * tags answering one 16-bit id show up as two UIDs. */
+ * tags answering one 16-bit id show up as two UIDs.
+ *
+ * bat/sol read "na" on a primary, as in the production-test PT line
+ * (SelfTest.c): the daughter board has no battery or solar divider - its
+ * VBAT comes from the fr9, which measures its own battery - so the 0 mV the
+ * idle Battery/SolarPower modules report there is not a reading. Until
+ * 2026-12-11 the line printed that 0 mV, and the production station showed
+ * "bat 0 mV" for every primary. */
 static void FRKERNEL_vFormatStatus(char *resp, size_t szResp)
 {
+    const bool bPrimary = (DEVICE_DISCOVERY_eGetDeviceRole() == DEVICE_ROLE_PRIMARY);
+    char acBat[8] = "na";
+    char acSol[8] = "na";
+    if (!bPrimary)
+    {
+        (void)snprintf(acBat, sizeof(acBat), "%umV", (unsigned)BAT_u16GetVoltage());
+        (void)snprintf(acSol, sizeof(acSol), "%umV", (unsigned)SOLAR_u16GetVSolarMV());
+    }
     (void)snprintf(resp, szResp,
-                   "%08" PRIX32 " sn=%08lX %s fw=v%u.%u.%u bl=v%lu bat=%umV sol=%umV "
+                   "%08" PRIX32 " sn=%08lX %s fw=v%u.%u.%u bl=v%lu bat=%s sol=%s "
                    "state=%s int=%umin log=%u%% uid=%08lX%08lX%08lX\r\n",
                    LORARADIO_u32GetUniqueId(),
                    (unsigned long)IDENTITY_u32GetSerial(),
-                   (DEVICE_DISCOVERY_eGetDeviceRole() == DEVICE_ROLE_PRIMARY) ? "PRIMARY" : "secondary",
+                   bPrimary ? "PRIMARY" : "secondary",
                    (unsigned)VERSION_SW_MAJOR, (unsigned)VERSION_SW_MINOR,
                    (unsigned)VERSION_SW_PATCH,
                    (unsigned long)TAMP->BKP2R,
-                   (unsigned)BAT_u16GetVoltage(), (unsigned)SOLAR_u16GetVSolarMV(),
+                   acBat, acSol,
                    FRKERNEL_pcProdState(),
                    (unsigned)MESHNETWORK_u8GetWakeupInterval(),
                    (unsigned)LOG_u8GetUsedPercent(),
