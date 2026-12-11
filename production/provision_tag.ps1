@@ -10,14 +10,18 @@
 #   - Optionally an Otii Arc on the tag's battery input. Primary and
 #     secondary run from the same battery type, so both are supplied at 3.8 V
 #     (-SupplyV). With it the script powers the board itself, power-cycles it,
-#     and measures current.
-#     Without it (or without an Otii Automation Toolbox licence on this PC) the
-#     board must be powered some other way; every step still runs except the
+#     and measures current, driving the Arc through the Otii 3 app's TCP
+#     server.
+#     Without it (no Otii 3 app running, its TCP server off, no Arc, or no
+#     Otii Automation licence) the run says so in a note and the board must
+#     be powered some other way; every step still runs except the
 #     current measurements, and resets go through the ST-LINK instead.
 #
 # What one run does
 #   1. Programs the firmware over SWD (newest combined bootloader+app hex in
-#      ..\Debug unless -FlashHex names one; -NoFlash skips it).
+#      ..\Debug - for a primary the newest *_primary_prod.hex, for a
+#      secondary the newest other one - unless -FlashHex names one; -NoFlash
+#      skips it).
 #   2. Reads the chip's 96-bit UID and its OTP identity slots over SWD, derives
 #      the radio id (same formula as LORARADIO_u32GetUniqueId) and checks the
 #      unit database: a radio id or serial already owned by another chip stops
@@ -25,10 +29,7 @@
 #   3. Secondary only: boots the board and lets its boot GPS fix run (up to
 #      5 min), then records the tag's session summary - TTFF, peak satellites
 #      and peak C/N0 - as the unit's antenna figure (GPS_* columns; recorded,
-#      not judged). With an Otii it then waits for the tag to put itself into
-#      production sleep (a unit not yet in service always does, once the boot
-#      fix has ended) and measures the SLEEP CURRENT - the first pass, before
-#      the test switched anything on.
+#      not judged).
 #   4. Resets the board and opens a kernel session on the debug UART inside the
 #      boot window, then runs the production test (kernel 'u'): live flash,
 #      accelerometer, GPS and radio checks, battery and solar readings, then
@@ -42,9 +43,16 @@
 #      passes, adds the unit to a The Things Stack import file (see "TTN
 #      import" below).
 #   6. Secondary: puts the tag into production sleep (kernel 'P', persisted, so
-#      the tag stays asleep through resets until its panel or a shake wakes it)
-#      and measures the SLEEP CURRENT again - the final pass, which proves that
-#      everything the test switched on was switched off again.
+#      the tag stays asleep through resets until its panel or a shake wakes it).
+#      Primary: ends the kernel session ('x') and waits for the board to end
+#      its boot window and sleep. With an Otii, both then measure the SLEEP
+#      CURRENT (SleepEnd_* columns; limit 20 uA secondary, 5 uA primary,
+#      -SleepMaxUA overrides). It is measured only here, after every
+#      peripheral has been through the test, which proves that everything the
+#      test switched on was switched off and de-initialised again. The
+#      ST-LINK must be off the tag for it: the station stops and asks the
+#      operator to unplug the ST-LINK cable at the tag, waits for a key,
+#      measures, then stops again until it is plugged back in.
 #   7. Resets once more and verifies the OTP record over SWD, independently of
 #      what the firmware said. After that reset a secondary runs its boot GPS
 #      fix again and then goes back to production sleep by itself (it is not
@@ -130,14 +138,16 @@
 #   - Firmware built with FRKERNEL_INTERFACE_UART (build_config.h; on by
 #     default) - the station talks to the tag through it.
 #   - Read-out protection at level 0 (SWD must be able to read UID and OTP).
-#   - For power tests: Otii desktop software with otiicli.exe and an Otii
-#     Automation Toolbox licence logged in on this PC; production\otii_agent.lua
-#     is the script it runs.
+#   - For power tests: the Otii 3 desktop app running on this PC with its TCP
+#     server on (127.0.0.1:1905 unless -OtiiHost / -OtiiPort say otherwise),
+#     the Arc connected to it, and an Otii Automation licence on the account
+#     logged in to the app (see the "Otii" section further down). Otii 2's
+#     otiicli is not used and cannot run beside Otii 3.
 #
 # Limits
 #   The current limits are parameters because they belong to the board, not to
 #   this script. Set them from a known-good unit before relying on them: run a
-#   few golden boards, read SleepStart/AllOn/SleepEnd from the test log, and
+#   few golden boards, read AllOn/SleepEnd from the test log, and
 #   put the limits a sensible margin outside what they measured.
 #
 # Examples
@@ -182,7 +192,7 @@ param(
     [switch] $NoOtii,
     [double] $SupplyV = 3.8,        # Otii output, both roles (same battery)
     [int]    $HoldS = 10,
-    [double] $SleepMaxUA = 50,      # placeholder - set from golden units
+    [double] $SleepMaxUA = 0,       # 0 = by role: secondary 20 uA, primary 5 uA
     [double] $AllOnMinMA = 5,       # placeholder - set from golden units
     [double] $AllOnMaxMA = 80,      # placeholder - set from golden units
     [int]    $BatToleranceMV = 150,
@@ -191,7 +201,9 @@ param(
     [int]    $Baud = 115200,
     [string] $Operator = $env:USERNAME,
     [string] $Programmer = '',
-    [string] $OtiiCli = ''
+    [string] $OtiiHost = '127.0.0.1',   # the Otii 3 app's TCP server
+    [int]    $OtiiPort = 1905,
+    [switch] $KeepOtiiRecordings        # leave each measurement's recording in the Otii project
 )
 
 Set-StrictMode -Version 2.0
@@ -203,6 +215,11 @@ $ErrorActionPreference = 'Stop'
 # double-click launchers (provision_secondary.cmd, provision_primary.cmd) start
 # this one. Same fix as in print_label.ps1.
 $Here = Split-Path -Parent $PSCommandPath
+
+# Sleep-current limit by role, measured with the ST-LINK unplugged from the
+# tag (see step 6): a secondary in production sleep 20 uA, a primary asleep
+# between scheduled wakes 5 uA. -SleepMaxUA overrides both.
+if ($SleepMaxUA -le 0) { $SleepMaxUA = $(if ($Role -eq 'primary') { 5 } else { 20 }) }
 if ($Database     -eq '') { $Database     = Join-Path $Here 'provisioned_units.csv' }
 if ($TestLog      -eq '') { $TestLog      = Join-Path $Here 'production_tests.csv' }
 if ($RunLogDir    -eq '') { $RunLogDir    = Join-Path $Here 'runs' }
@@ -524,7 +541,12 @@ function Add-TtnImportRow([string] $devEui, [string] $serial) {
 function Find-FlashHex {
     if ($FlashHex -ne '') { return $FlashHex }
     $dir = Join-Path $Here '..\Debug'
+    # A primary gets the newest primary production image
+    # (frtag3_<M>_<m>_<p>_bl_<b>_primary_prod.hex: no FR9_LINK_ON_DEBUG_UART,
+    # so its fr9 link is the real USART1). A secondary gets the newest
+    # combined image that is not one of those.
     $hex = Get-ChildItem -Path $dir -Filter 'frtag3_*_bl_*.hex' -ErrorAction SilentlyContinue |
+           Where-Object { ($_.Name -like '*_primary_prod.hex') -eq ($Role -eq 'primary') } |
            Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($hex) { return $hex.FullName }
     return $null
@@ -574,106 +596,273 @@ function Send-Line([string] $cmd) {
     $script:Port.Write("$cmd`r")
 }
 
-# ---- Otii (through otiicli + otii_agent.lua) -------------------------------
+# ---- Otii (Otii 3 desktop app, TCP server) ---------------------------------
+#
+# The Otii 3 app serves its automation API on a TCP socket (in the app: TCP
+# server on, default 127.0.0.1:1905, -OtiiHost / -OtiiPort). The app must be
+# running with that server on, the Arc connected and an Otii Automation
+# licence available to the account logged in to the app. The station talks to
+# that server directly: Otii 2's otiicli, which used to run a Lua agent for
+# the station, refuses to start while Otii 3 runs ("You can only have one
+# Otii/Otiicli running at a time").
+#
+# Protocol: one JSON object per line, CRLF terminated.
+#   request   {"type":"request","cmd":...,"trans_id":"<n>","data":{...}}
+#   answer    {"type":"response","cmd":...,"trans_id":"<n>","data":{...}}
+#   error     {"type":"error","errorcode":...,"trans_id":"<n>",...}
+# The server also sends lines nobody asked for - {"type":"information",...}
+# once on connect, "progress" lines during long commands - so answers are
+# paired with requests by trans_id and everything else is skipped.
+#
+# Commands used, as named by Otii 3.5.5 (Otii 3 renamed Otii 2's
+# project_start, project_stop and project_get_last_recording_id; the old
+# names answer "Invalid command"): otii_has_license, otii_get_licenses,
+# otii_reserve_license, otii_get_devices, otii_get_active_project,
+# otii_create_project, arc_set_main, arc_set_supply_power_box,
+# arc_enable_channel, arc_set_main_voltage, project_start_recording,
+# project_stop_recording, project_get_last_recording,
+# recording_get_channel_info, recording_get_channel_statistics,
+# recording_delete.
+#
+# Hazard: on 2026-12-10 one recording_get_channel_statistics call whose "to"
+# lay past the end of the recording hung the whole server - it answered
+# "Not ready" to every command until the app was restarted. Measure-Current
+# therefore takes the window only from recording_get_channel_info and stops
+# one sample short of its end, and a "Not ready" answer while connecting
+# means no Otii this run, with a note saying to restart the app.
+#
+# The Automation licence is reserved for this PC the first time the station
+# finds it free, and kept: the next run then finds it with otii_has_license
+# and needs no round trip to Qoitech's licence server. Return it in the Otii
+# app to move it to another PC.
+#
+# Recordings land in the project open in the app; the server has no other.
+# Each measurement's recording is deleted once its statistics are read, so a
+# day of production does not pile hundreds of recordings into the operator's
+# project. -KeepOtiiRecordings leaves them there, to look at a bad unit.
 
-function Read-OtiiLine($o, [int] $timeoutMs) {
-    if ($null -eq $o.Pending) { $o.Pending = $o.Proc.StandardOutput.ReadLineAsync() }
-    if (-not $o.Pending.Wait($timeoutMs)) { return $null }
-    $line = $o.Pending.Result
-    $o.Pending = $null
-    if ($null -ne $line) { Add-Content -Path $RunLog -Value ("OTII< " + $line) }
-    return $line
-}
-
-function Start-Otii {
-    if ($NoOtii) { Add-Note 'Otii disabled (-NoOtii) - no power tests'; return $null }
-    $cli = $OtiiCli
-    if ($cli -eq '') {
-        $cmd = Get-Command 'otiicli.exe' -ErrorAction SilentlyContinue
-        if ($cmd) { $cli = $cmd.Source } else { $cli = 'C:\Program Files\otii\otiicli.exe' }
-    }
-    if (-not (Test-Path $cli)) { Add-Note 'otiicli.exe not found - no power tests'; return $null }
-
-    $agent = Join-Path $Here 'otii_agent.lua'
-    $pipe  = 'frtag3-otii-' + $PID
-    $psi = New-Object System.Diagnostics.ProcessStartInfo $cli
-    $psi.Arguments              = ('-n "{0}" {1}' -f $agent, $pipe)
-    $psi.UseShellExecute        = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError  = $true
-    $psi.CreateNoWindow         = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $o = @{ Proc = $proc; Pending = $null; Pipe = $null }
-
-    # otiicli prints its own errors ("No available license", "No Otii Arc
-    # found") on stdout and exits; anything but READY means no Otii this run.
-    $line = $null
-    $deadline = (Get-Date).AddSeconds(20)
-    while ((Get-Date) -lt $deadline) {
-        $line = Read-OtiiLine $o 1000
-        if ($null -ne $line -and $line -match 'READY') { break }
-        if ($proc.HasExited) { break }
-        if ($null -ne $line -and $line -match 'licen[cs]e|No Otii|Cannot|error') {
-            Add-Note "Otii not available ($line) - no power tests"
-            if (-not $proc.HasExited) { $proc.Kill() }
-            return $null
-        }
-    }
-    if ($proc.HasExited -or ($null -eq $line) -or ($line -notmatch 'READY')) {
-        $why = 'agent did not start'
-        if ($proc.HasExited) {
-            $err = ($proc.StandardError.ReadToEnd() + ' ' + $proc.StandardOutput.ReadToEnd()).Trim() -replace '\s+', ' '
-            if ($err) { $why = $err }
-        }
-        Add-Note "Otii not available ($why) - no power tests"
-        if (-not $proc.HasExited) { $proc.Kill() }
-        return $null
-    }
-
-    $o.Pipe = New-Object System.IO.Pipes.NamedPipeClientStream '.', $pipe, ([System.IO.Pipes.PipeDirection]::InOut)
-    try { $o.Pipe.Connect(5000) } catch {
-        Add-Note "Otii agent pipe did not open ($_) - no power tests"
-        $proc.Kill(); return $null
-    }
-    Log 'Otii Arc connected'
-    return $o
-}
-
-# One command, one answer line (OK / MEAS / ERR). $null on timeout.
-function Invoke-Otii([string] $cmd, [int] $timeoutMs = 10000) {
-    $o = $script:Otii
-    if ($null -eq $o) { return $null }
-    Add-Content -Path $RunLog -Value ("OTII> " + $cmd)
-    $bytes = [System.Text.Encoding]::ASCII.GetBytes($cmd)
-    $o.Pipe.Write($bytes, 0, $bytes.Length)
-    $o.Pipe.Flush()
-    $deadline = (Get-Date).AddMilliseconds($timeoutMs)
-    while ((Get-Date) -lt $deadline) {
-        $line = Read-OtiiLine $o 500
-        if ($null -ne $line -and $line -match '^(OK|MEAS|ERR)') { return $line }
-        if ($o.Proc.HasExited) { break }
-    }
+# A property of a parsed JSON object, $null when it is absent (StrictMode
+# refuses to read a missing property).
+function Get-JsonProp($obj, [string] $name) {
+    if ($null -eq $obj) { return $null }
+    $p = $obj.PSObject.Properties[$name]
+    if ($p) { return $p.Value }
     return $null
 }
 
-function Set-OtiiOrNote([string] $cmd) {
-    $r = Invoke-Otii $cmd
-    if ($r -ne 'OK') { Add-Fail "Otii '$cmd' answered '$r'" }
-}
-
-# Average current over $ms milliseconds, in amperes; $null if not measurable.
-function Measure-Current([int] $ms) {
-    $r = Invoke-Otii "meas $ms" ($ms + 20000)
-    if ($null -eq $r -or $r -notmatch '^MEAS avg=(\S+) min=(\S+) max=(\S+) n=(\d+)') {
-        Add-Fail "Otii measurement failed ('$r')"
+# The next line from the server; $null when none arrived within $timeoutMs.
+# A line still on its way stays pending for the next call. A closed or broken
+# connection marks the Otii as gone ($o.Hung).
+function Read-OtiiLine($o, [int] $timeoutMs) {
+    if ($null -eq $o.Pending) { $o.Pending = $o.Reader.ReadLineAsync() }
+    try {
+        if (-not $o.Pending.Wait($timeoutMs)) { return $null }
+        $line = $o.Pending.Result
+    } catch {
+        $o.Pending = $null
+        $o.Hung = 'connection to the Otii app lost'
         return $null
     }
-    return [pscustomobject]@{
-        Avg = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
-        Min = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
-        Max = [double]::Parse($Matches[3], [Globalization.CultureInfo]::InvariantCulture)
-        N   = [int]$Matches[4]
+    $o.Pending = $null
+    if ($null -eq $line) { $o.Hung = 'connection closed by the Otii app'; return $null }
+    Add-Content -Path $RunLog -Value ("OTII< " + $line)
+    return $line
+}
+
+# One request. Returns the answer's "data" object (an empty object when the
+# answer carries none), or $null when the server answered with an error or
+# not at all - $o.LastError says which. A server that let one request time out
+# is taken as hung: every later call fails at once instead of each waiting out
+# its own timeout while the run winds down.
+function Invoke-Otii([string] $cmd, [hashtable] $data = @{}, [int] $timeoutMs = 5000, $o = $script:Otii) {
+    if ($null -eq $o) { return $null }
+    if ($o.Hung) { $o.LastError = $o.Hung; return $null }
+    $o.TransId++
+    $id  = [string]$o.TransId
+    $req = [ordered]@{ type = 'request'; cmd = $cmd; trans_id = $id }
+    if ($data.Count -gt 0) { $req.data = $data }
+    $json = ConvertTo-Json -InputObject $req -Compress -Depth 5
+    Add-Content -Path $RunLog -Value ("OTII> " + $json)
+    try {
+        $o.Writer.Write($json + "`r`n")
+        $o.Writer.Flush()
+    } catch {
+        $o.Hung = 'connection to the Otii app lost'
+        $o.LastError = $o.Hung
+        return $null
     }
+    $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+    while ((Get-Date) -lt $deadline) {
+        $line = Read-OtiiLine $o 250
+        if ($null -eq $line) {
+            if ($o.Hung) { break }
+            continue
+        }
+        try { $msg = ConvertFrom-Json $line } catch { continue }
+        # Skip information lines, a late answer to an earlier request, and
+        # "progress" lines, which carry this request's trans_id but are not
+        # its answer.
+        if ((Get-JsonProp $msg 'trans_id') -ne $id) { continue }
+        $type = Get-JsonProp $msg 'type'
+        if ($type -eq 'error') {
+            $o.LastError = '{0}: {1}' -f $cmd, (Get-JsonProp $msg 'errorcode')
+            return $null
+        }
+        if ($type -ne 'response') { continue }
+        $d = Get-JsonProp $msg 'data'
+        if ($null -eq $d) { $d = New-Object psobject }
+        return $d
+    }
+    if (-not $o.Hung) { $o.Hung = "no answer to $cmd within $timeoutMs ms" }
+    $o.LastError = $o.Hung
+    return $null
+}
+
+# Give up on the Otii for this run: note why, close the connection, $null.
+function Skip-Otii($o, [string] $why) {
+    if ($o.LastError -match 'Not ready') { $why += " - the Otii 3 server is stuck, restart the Otii 3 app" }
+    Add-Note "Otii not available ($why) - no power tests"
+    try { $o.Client.Close() } catch { }
+    return $null
+}
+
+# Connect to the Otii 3 app and make its Arc the station's supply: licence,
+# first Arc, power-box mode with the output off, current channel on, and the
+# project the recordings go to. $null (with a note) when any of it is
+# missing, so the run carries on without power data.
+function Start-Otii {
+    if ($NoOtii) { Add-Note 'Otii disabled (-NoOtii) - no power tests'; return $null }
+
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $client.BeginConnect($OtiiHost, $OtiiPort, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(2000)) { throw 'connect timed out' }
+        $client.EndConnect($ar)
+    } catch {
+        $client.Close()
+        Add-Note ("Otii not available (nothing answers on {0}:{1} - Otii 3 app not running, or its TCP server off) - no power tests" -f $OtiiHost, $OtiiPort)
+        return $null
+    }
+    $stream = $client.GetStream()
+    $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+    $writer = New-Object System.IO.StreamWriter($stream, (New-Object System.Text.UTF8Encoding($false)))
+    $o = @{
+        Client = $client; Reader = $reader; Writer = $writer; Pending = $null
+        TransId = 0; Hung = $null; LastError = ''
+        DeviceId = $null; ProjectId = $null
+    }
+
+    # Licence: this PC holds one already, or reserve a free Automation licence.
+    $has = Invoke-Otii 'otii_has_license' @{ license_type = 'Automation' } -o $o
+    if ($null -eq $has) { return (Skip-Otii $o $o.LastError) }
+    if (-not (Get-JsonProp $has 'has_license')) {
+        $lic = Invoke-Otii 'otii_get_licenses' -o $o
+        if ($null -eq $lic) { return (Skip-Otii $o "no Automation licence, and the licence list failed: $($o.LastError) - logged in to the Otii app?") }
+        $free = @(Get-JsonProp $lic 'licenses') | Where-Object {
+            (Get-JsonProp $_ 'type') -match 'Automation' -and (Get-JsonProp $_ 'available') -ne $false
+        } | Select-Object -First 1
+        if ($null -eq $free) { return (Skip-Otii $o 'no free Otii Automation licence on this account') }
+        $licId = Get-JsonProp $free 'id'
+        if ($null -eq (Invoke-Otii 'otii_reserve_license' @{ license_id = $licId } 15000 -o $o)) {
+            return (Skip-Otii $o "Automation licence $licId could not be reserved: $($o.LastError)")
+        }
+        Log "Otii Automation licence $licId reserved for this PC"
+    }
+
+    # The first Arc (an Ace speaks the same arc_* commands).
+    $dev = Invoke-Otii 'otii_get_devices' @{ timeout = 3 } 8000 -o $o
+    if ($null -eq $dev) { return (Skip-Otii $o $o.LastError) }
+    $arc = @(Get-JsonProp $dev 'devices') | Where-Object { (Get-JsonProp $_ 'type') -match '^(Arc|Ace)' } | Select-Object -First 1
+    if ($null -eq $arc) { return (Skip-Otii $o 'no Otii Arc connected to the Otii app') }
+    $o.DeviceId = Get-JsonProp $arc 'device_id'
+    $dv = @{ device_id = $o.DeviceId }
+
+    # Output off before anything else changes, then a plain supply (not the
+    # battery emulator) with the main current channel recording.
+    $steps = @(
+        @('arc_set_main',             @{ device_id = $o.DeviceId; enable = $false }),
+        @('arc_set_supply_power_box', $dv),
+        @('arc_enable_channel',       @{ device_id = $o.DeviceId; channel = 'mc'; enable = $true })
+    )
+    foreach ($s in $steps) {
+        if ($null -eq (Invoke-Otii $s[0] $s[1] -o $o)) { return (Skip-Otii $o $o.LastError) }
+    }
+
+    # Recordings go to the project open in the app; open one if there is none.
+    $prj = Invoke-Otii 'otii_get_active_project' -o $o
+    $o.ProjectId = Get-JsonProp $prj 'project_id'
+    if ($null -eq $o.ProjectId -or $o.ProjectId -lt 0) {
+        $prj = Invoke-Otii 'otii_create_project' -o $o
+        $o.ProjectId = Get-JsonProp $prj 'project_id'
+        if ($null -eq $o.ProjectId -or $o.ProjectId -lt 0) { return (Skip-Otii $o "no Otii project: $($o.LastError)") }
+    }
+
+    Log ("Otii {0} ({1}) connected, project {2}" -f (Get-JsonProp $arc 'name'), $o.DeviceId, $o.ProjectId)
+    return $o
+}
+
+# Switch the output off and close the connection; end of run, errors ignored.
+function Stop-Otii {
+    $o = $script:Otii
+    if ($null -eq $o) { return }
+    if ($o.DeviceId) { [void](Invoke-Otii 'arc_set_main' @{ device_id = $o.DeviceId; enable = $false } 3000) }
+    try { $o.Client.Close() } catch { }
+    $script:Otii = $null
+}
+
+# A setting the run depends on. Once the Otii is in use its power and its
+# measurements are part of the test, so a failure here fails the unit.
+function Set-Otii([string] $what, [string] $cmd, [hashtable] $data) {
+    if ($null -eq (Invoke-Otii $cmd $data)) { Add-Fail ("Otii {0} failed ({1})" -f $what, $script:Otii.LastError) }
+}
+
+function Set-OtiiMain([bool] $on) {
+    Set-Otii $(if ($on) { 'power on' } else { 'power off' }) 'arc_set_main' @{ device_id = $script:Otii.DeviceId; enable = $on }
+}
+
+# Record the main current for $ms milliseconds. Returns Avg/Min/Max in
+# amperes and the sample count N; $null (and a failure) if not measurable.
+function Measure-Current([int] $ms) {
+    $o = $script:Otii
+    $p = @{ project_id = $o.ProjectId }
+    if ($null -eq (Invoke-Otii 'project_start_recording' $p)) { Add-Fail "Otii could not start a recording ($($o.LastError))"; return $null }
+    Start-Sleep -Milliseconds $ms
+    if ($null -eq (Invoke-Otii 'project_stop_recording' $p 10000)) { Add-Fail "Otii could not stop its recording ($($o.LastError))"; return $null }
+    $recId = Get-JsonProp (Invoke-Otii 'project_get_last_recording' $p) 'recording_id'
+    if ($null -eq $recId -or $recId -lt 0) { Add-Fail "Otii recording not found ($($o.LastError))"; return $null }
+
+    $result = $null
+    $why    = $null
+    $ch   = @{ recording_id = $recId; device_id = $o.DeviceId; channel = 'mc' }
+    $info = Invoke-Otii 'recording_get_channel_info' $ch
+    $from = Get-JsonProp $info 'from'
+    $to   = Get-JsonProp $info 'to'
+    $rate = Get-JsonProp $info 'sample_rate'
+    if ($null -eq $info) { $why = $o.LastError }
+    elseif ($null -eq $from -or $null -eq $to -or $null -eq $rate -or $rate -le 0 -or $to -le $from) { $why = 'no current samples recorded' }
+    elseif (($to - $from) -lt ($ms / 2000.0)) { $why = ('recording covers {0} s of {1} s' -f ($to - $from), ($ms / 1000.0)) }
+    else {
+        # One sample short of the end the server itself reported: a "to"
+        # past the end of the recording hangs the server (see above).
+        $last = $to - (1 / $rate)
+        $st = Invoke-Otii 'recording_get_channel_statistics' @{
+            recording_id = $recId; device_id = $o.DeviceId; channel = 'mc'; from = $from; to = $last
+        } 15000
+        $avg = Get-JsonProp $st 'average'
+        if ($null -eq $st) { $why = $o.LastError }
+        elseif ($null -eq $avg) { $why = 'no average in the statistics' }
+        else {
+            $result = [pscustomobject]@{
+                Avg = [double]$avg
+                Min = [double](Get-JsonProp $st 'min')
+                Max = [double](Get-JsonProp $st 'max')
+                N   = [int][math]::Round(($last - $from) * $rate)
+            }
+        }
+    }
+    if (-not $KeepOtiiRecordings) { [void](Invoke-Otii 'recording_delete' @{ recording_id = $recId }) }
+    if ($null -eq $result) { Add-Fail "Otii measurement failed ($why)" }
+    return $result
 }
 
 # ---- Target control --------------------------------------------------------
@@ -683,9 +872,9 @@ function Measure-Current([int] $ms) {
 # reset and would inflate the sleep current). Without one, NRST via ST-LINK.
 function Reset-Target {
     if ($script:Otii) {
-        Set-OtiiOrNote 'off'
+        Set-OtiiMain $false
         Start-Sleep -Seconds $POWER_OFF_S
-        Set-OtiiOrNote 'on'
+        Set-OtiiMain $true
     } else {
         # Connect under reset: a HOTPLUG connect cannot reach a tag in STOP2
         # (production sleep), which is where a secondary spends most of a run.
@@ -720,8 +909,8 @@ function Wait-Boot {
     }
 }
 
-# Wait for the tag to report production sleep, then measure. $label is the
-# test-log column prefix.
+# Let the board settle into sleep, then measure. $label is the test-log
+# column prefix.
 function Measure-Sleep([string] $label) {
     Start-Sleep -Seconds $SLEEP_SETTLE_S
     $m = Measure-Current $SLEEP_MEASURE_MS
@@ -731,6 +920,25 @@ function Measure-Sleep([string] $label) {
     $script:R["${label}Max_uA"] = [math]::Round($m.Max * 1e6, 1)
     if ($ua -gt $SleepMaxUA) { Add-Fail ("{0} sleep current {1} uA > {2} uA" -f $label, $ua, $SleepMaxUA) }
     else { Log ("{0} sleep current {1} uA (limit {2})" -f $label, $ua, $SleepMaxUA) 'Green' }
+}
+
+# Stop for the operator: show what to do at the board, beep, and wait for a
+# key. Keys pressed earlier are thrown away first, so a stray key cannot skip
+# the step. The prompt and the moment it was answered go to the run log.
+function Wait-Operator([string] $msg) {
+    Add-Content -Path $RunLog -Value ('{0} OPERATOR: {1}' -f (Get-Date).ToString('HH:mm:ss.fff'), $msg)
+    Write-Host ''
+    Write-Host ("  >>> {0}" -f $msg) -ForegroundColor Cyan
+    Write-Host '  >>> Then press any key to continue.' -ForegroundColor Cyan
+    try { [Console]::Beep(880, 200) } catch { }
+    try {
+        $Host.UI.RawUI.FlushInputBuffer()
+        [void]$Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+    } catch {
+        [void](Read-Host '  >>> (press Enter)')
+    }
+    Add-Content -Path $RunLog -Value ('{0} operator continued' -f (Get-Date).ToString('HH:mm:ss.fff'))
+    Write-Host ''
 }
 
 # ---- Unit folder and label --------------------------------------------------
@@ -918,8 +1126,8 @@ try {
     if (-not $DryRun) {
         $script:Otii = Start-Otii
         if ($script:Otii) {
-            Set-OtiiOrNote ('volt {0}' -f $SupplyV.ToString([Globalization.CultureInfo]::InvariantCulture))
-            Set-OtiiOrNote 'on'
+            Set-Otii ('supply voltage {0} V' -f $SupplyV) 'arc_set_main_voltage' @{ device_id = $script:Otii.DeviceId; value = $SupplyV }
+            Set-OtiiMain $true
             Start-Sleep -Seconds 1
             $R.SupplyV = $SupplyV
         }
@@ -1032,7 +1240,7 @@ try {
     $script:Port = Open-Uart (Find-ComPort)
     Log "Debug UART on $($script:Port.PortName)"
 
-    # -- 3. Boot GPS fix (secondary), then first-pass sleep current (Otii) --
+    # -- 3. Boot GPS fix (secondary) --
     # Every secondary boot runs a GNSS session before the tag enters its mode
     # (DEVICE_DISCOVERY_BOOT_GPS_TIMEOUT_S). The station lets it run - no
     # kernel session, which would cancel it - and records the tag's one-line
@@ -1060,15 +1268,6 @@ try {
             else { Add-Note ("no GPS fix in the boot session ({0} after {1} s), {2}" -f $Matches[1], $Matches[3], $summary) }
         } else {
             Add-Note "unrecognised GPS session line: $g"
-        }
-
-        if ($script:Otii) {
-            Log 'Waiting for the tag to enter production sleep ...'
-            if (Wait-Line 'ProductionSleep' 15) {
-                Measure-Sleep 'SleepStart'
-            } else {
-                Add-Note 'tag did not go to production sleep by itself - it is marked in service; first-pass sleep current skipped'
-            }
         }
     }
 
@@ -1153,14 +1352,49 @@ try {
         }
     }
 
-    # -- 6. Sleep and final-pass current --
+    # -- 6. Sleep current, both roles --
+    # Measured only here, after every peripheral has been through the
+    # production test, so it proves that everything the test switched on was
+    # switched off and de-initialised again. (Until 2026-12-11 a secondary was
+    # also measured once before the test, as SleepStart; that pass is gone and
+    # its columns stay empty.)
+    #
+    # The ST-LINK must be off the tag while it is measured: its SWD and VCP
+    # lines feed current into the sleeping MCU's pins (0.26 mA on the first
+    # V3 RevA primary with it attached, against a 5 uA limit). So the station
+    # closes the UART, asks the operator to unplug the ST-LINK cable at the
+    # tag and waits for a key, measures, then asks for it to be plugged back
+    # in - step 7 needs SWD again. Unplug it at the tag, not at the PC: an
+    # ST-LINK without USB power still hangs on the tag's pins.
     if ($Role -eq 'secondary') {
         Send-Line 'P'
         if (-not (Wait-Line 'production sleep - wakes' 5)) { Add-Fail "tag did not acknowledge 'P'" }
-        if ($script:Otii) { Measure-Sleep 'SleepEnd' }
     } else {
+        # A primary has no production sleep. After 'x' it stays awake until
+        # its boot window ends (APP_BOOT_WINDOW_MS after boot; an open kernel
+        # session holds the window, so it ends on the first heartbeat after
+        # 'x' if the session outlasted it), puts its radio to sleep and drops
+        # into STOP2 between scheduled wakes - on the first V3 RevA primary,
+        # 3.7 mA awake to 0.26 mA within a second of the line below
+        # (2026-12-11, bench image, ST-LINK attached). Its next scheduled wake
+        # is minutes away, well clear of the measurement. The firmware skips
+        # the line when an AppTask pass happens to be running at that moment
+        # (the pass sleeps the radio at its own tail), so a missing line is a
+        # note and the current is measured anyway: the limit judges it.
         Send-Line 'x'
         [void](Wait-Line '^bye' 5)
+        if ($script:Otii) {
+            Log 'Waiting for the primary to end its boot window and sleep ...'
+            if (-not (Wait-Line 'boot window over - radio asleep' ($BOOT_WINDOW_S + 10))) {
+                Add-Note "no 'boot window over' line from the primary - sleep current measured regardless"
+            }
+        }
+    }
+    if ($script:Otii) {
+        $script:Port.Close()
+        Wait-Operator 'Unplug the ST-LINK cable from the tag now (at the tag, not the USB end).'
+        Measure-Sleep 'SleepEnd'
+        Wait-Operator 'Plug the ST-LINK cable back into the tag now.'
     }
 
     # -- 7. Independent OTP check over SWD (inside the next boot window) --
@@ -1203,10 +1437,7 @@ catch {
 }
 finally {
     if ($script:Port -and $script:Port.IsOpen) { $script:Port.Close() }
-    if ($script:Otii) {
-        [void](Invoke-Otii 'exit' 5000)
-        if (-not $script:Otii.Proc.HasExited) { $script:Otii.Proc.Kill() }
-    }
+    Stop-Otii
 
     if (-not $R.Contains('Result')) { $R.Result = $(if ($script:Fails.Count -eq 0) { 'PASS' } else { 'FAIL' }) }
     $R.Failures = ($script:Fails -join '; ')
