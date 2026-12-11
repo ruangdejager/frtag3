@@ -78,8 +78,8 @@
  * Level LED (ENABLE_MOVE_LEVEL_LED, bench only)
  * ----------------------------------------------
  * The fr9's movement LED (move.c MOVE_vEvalMovementLevel, LED_YELLOW there),
- * on green, for watching the trigger algorithm without a cable. Same rule,
- * sample for sample:
+ * for watching the trigger algorithm without a cable. Same rule, sample for
+ * sample:
  *   - level at or above the zone's maxLevel, in an active day-time zone:
  *     LED on (only while the LED setting is on - the fr9's ee_ledsActive);
  *   - level at or above maxLevel outside an active zone: LED left as it is,
@@ -89,17 +89,22 @@
  * counter up. Unlike the fr9, the tag only evaluates samples in service, so
  * out of service the LED is off.
  *
- * The one difference is timing. The fr9 runs this at 25 Hz in real time; the
- * tag sleeps in STOP2 between heartbeats while the accelerometer fills its
- * FIFO, and runs the whole second's batch through the same rule at the 1 Hz
- * wake. The pin is written once, with the state the batch's last sample left,
- * which is where the fr9's LED would be at that moment; it then holds for the
- * next second (GPIO levels are retained in STOP2). The LED is therefore the
- * fr9's LED, sampled once a second and a second late.
+ * It is LED_AUX, blue on a secondary. On the fr9 that LED is the movement
+ * LED's alone, and on this board blue is the one LED nothing routine drives -
+ * only the radio test modes, and Movement keeps off it while one runs. The
+ * first images of this option (2026-12-10) used green, and on the bench green
+ * also lit with nothing moving: the GPS companion flash during the 300 s boot
+ * fix, the shake-step flash and, in production sleep, the sleep indicator all
+ * drive green on this board.
  *
- * Green is held through HAL_SYSTEM_vSetGreenHold, so the sleep indicator,
- * the GPS companion flash and the shake-sequence flash cannot turn it off
- * underneath.
+ * The one difference from the fr9 is timing. The fr9 runs this at 25 Hz in
+ * real time; the tag sleeps in STOP2 between heartbeats while the
+ * accelerometer fills its FIFO, and runs the whole second's batch through the
+ * same rule at the 1 Hz wake. The pin is written once, with the state the
+ * batch's last sample left, which is where the fr9's LED would be at that
+ * moment; it then holds for the next second (GPIO levels are retained in
+ * STOP2). The LED is therefore the fr9's LED, sampled once a second and a
+ * second late.
  */
 
 #include <stdbool.h>
@@ -121,6 +126,7 @@
 #include "settings.h"        /* movementAlarm.*, inService */
 #include "Acc.h"
 #include "DeviceDiscovery.h"
+#include "RadioTestMode.h"   /* RADIOTESTMODE_bActive: owns LED_AUX while it runs */
 
 #include "build_config.h"
 
@@ -759,7 +765,13 @@ static void MOVE_vEvalMovementLevel(void)
      * STOP2 that follows. Out of service no sample is judged, so it is off. */
     if (!bInService)
         bLevelLed = false;
-    MOVE_DRIVER_vLevelLed(bLevelLed);
+    /* A radio test owns LED_AUX while it runs (its TX flash, the carrier
+     * light) and turns it off when it ends; the next batch takes it back. */
+    if (!RADIOTESTMODE_bActive())
+    {
+        if (bLevelLed) MOVE_DRIVER_vLevelLedOn();
+        else           MOVE_DRIVER_vLevelLedOff();
+    }
 #endif
 }
 

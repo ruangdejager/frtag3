@@ -44,16 +44,15 @@ static inline void MOVE_DRIVER_vLedOn(void)
 static inline void MOVE_DRIVER_vLedOff(void)
 {
     if (HAL_SYSTEM_eGetSleepIndicatorLed() == HAL_SYSTEM_SLEEP_LED_RED)
-    {
-        /* Green held by the movement level LED: leave it lit. */
-        if (!HAL_SYSTEM_bGreenHeld())
-            BSP_LED_Off(LED_GREEN);
-    }
+        BSP_LED_Off(LED_GREEN);
     else
         BSP_LED_Off(LED_RED);
 }
 
-/* Movement level LED (ENABLE_MOVE_LEVEL_LED): green held on / released. */
-#define MOVE_DRIVER_vLevelLed(bOn)          HAL_SYSTEM_vSetGreenHold(bOn)
+/* Movement level LED (ENABLE_MOVE_LEVEL_LED): LED_AUX, blue on a secondary.
+ * Only the radio test modes drive it otherwise; Movement leaves it alone
+ * while one runs (Movement.c). */
+#define MOVE_DRIVER_vLevelLedOn()           BSP_LED_On(LED_AUX)
+#define MOVE_DRIVER_vLevelLedOff()          BSP_LED_Off(LED_AUX)
 
 #endif /* WORKER_MOVEMENT_MOVEMENT_DRIVER_H_ */

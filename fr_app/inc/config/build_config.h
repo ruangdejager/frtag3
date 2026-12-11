@@ -130,18 +130,17 @@
 #define ENABLE_MOVEMENT_SENSOR_DATA_API
 
 /* Movement level LED, for testing the high-activity triggers on the bench:
- * the fr9's movement LED (move.c), on green. Per accelerometer sample, on
- * while the level is at or above the day-time zone's maxLevel in an active
- * zone, off below it - lit exactly while the trigger window counter is
- * climbing. It works in STOP2: the FIFO is drained at every 1 Hz wake and the
- * pin takes the state the batch's last sample left. Green then belongs to
- * this option: the sleep indicator, GPS and shake flashes cannot clear it.
- * Like the fr9 it obeys the fr9 LED setting (code 61 keeps it dark).
+ * the fr9's movement LED (move.c), on LED_AUX (blue on a secondary, which
+ * nothing routine drives). Per accelerometer sample, on while the level is at
+ * or above the day-time zone's maxLevel in an active zone, off below it - lit
+ * exactly while the trigger window counter is climbing. It works in STOP2:
+ * the FIFO is drained at every 1 Hz wake and the pin takes the state the
+ * batch's last sample left. Like the fr9 it obeys the fr9 LED setting (code
+ * 61 keeps it dark); a radio test (kernel B / C) has the LED while it runs.
  * Secondary only (Movement does not run on a primary). Needs ENABLE_LEDS.
  *
  * Off in every release image: a lit LED on an animal that is moving all day
- * costs battery. Consumed by fr_app/Worker/Movement/Movement.c, through
- * HAL_SYSTEM_vSetGreenHold (Hal/src/hal_system.c). */
+ * costs battery. Consumed by fr_app/Worker/Movement/Movement.c. */
 #define ENABLE_MOVE_LEVEL_LED
 
 /* --------------------------------------------------------------------------
