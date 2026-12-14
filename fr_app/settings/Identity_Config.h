@@ -31,7 +31,7 @@
  *   [2]      format     IDENTITY_FORMAT
  *   [3]      reserved   0
  *   [4..7]   serial     the production serial number, 1..0xFFFFFFFE
- *   [8..11]  radio id   LORARADIO_u32GetUniqueId() of the unit it was written
+ *   [8..11]  radio id   LORARADIO_u32GetRadioId()  of the unit it was written
  *                       on - the explicit serial <-> radio id link
  *   [12..15] crc        CRC-32 (crc32.h) over bytes 0..11 followed by the
  *                       12-byte UID, UID word 0 first, each word little-endian

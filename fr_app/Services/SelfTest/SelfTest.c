@@ -331,7 +331,7 @@ bool SELFTEST_bRunProductionTest(uint32_t u32HoldS, SelfTestReply_f pfReply, voi
                    bRadio ? "ok" : "FAIL",
                    acNf, acBat, acSol,
                    (unsigned long)IDENTITY_u32GetSerial(),
-                   (unsigned long)LORARADIO_u32GetUniqueId(),
+                   (unsigned long)LORARADIO_u32GetRadioId(),
                    (unsigned)VERSION_SW_MAJOR, (unsigned)VERSION_SW_MINOR,
                    (unsigned)VERSION_SW_PATCH);
     pfReply(pvCtx, acLine);

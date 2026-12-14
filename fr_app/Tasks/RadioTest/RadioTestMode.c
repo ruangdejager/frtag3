@@ -326,7 +326,7 @@ static uint8_t RTM_u8BuildFrame(uint8_t *pu8Buf, uint16_t u16Seq, bool bGps)
     pu8Buf[1] = RSSI_TEST_ID_0;
     pu8Buf[2] = RSSI_TEST_ID_1;
     pu8Buf[3] = RSSI_TEST_FORMAT_VER;
-    RTM_vPut32Le(&pu8Buf[4], LORARADIO_u32GetUniqueId());
+    RTM_vPut32Le(&pu8Buf[4], LORARADIO_u32GetDeviceId());
     RTM_vPut16Le(&pu8Buf[8], u16Seq);
     pu8Buf[10] = (uint8_t)(int8_t)TX_OUTPUT_POWER;
     pu8Buf[11] = bSecondary ? RSSI_TEST_ANTENNA_ID_SECONDARY

@@ -14,7 +14,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Log partition: 0x40000-0x7CFFF, 244 KB of the 512 KB device.
+/* Log partition: 0x40000-0x74FFF, 212 KB of the 512 KB device.
  *
  * The region below belongs to the OTA image scratchpad + metadata
  * (0x00000-0x3BFFF, fr_app/Worker/Fota/Fota_Config.h) and the unit's settings
@@ -28,7 +28,7 @@
  * not mistaken for settings - it carries no valid record header - and is
  * erased the first time the settings store rotates into each bank.
  *
- * The top three 4 KB sectors were taken off the log:
+ * The sectors above it were taken off the top of the log:
  *
  *   0x7F000-0x7FFFF  flash self-test scratch (FLASH_SELFTEST_ADDR in
  *                    Device/Flash/Flash_Config.h). The self-test needs
@@ -48,13 +48,26 @@
  *                    old log text, which the journal reads as "no records" and
  *                    erases on first rotation. LOG_vErase and LOG_vEraseAll
  *                    both leave these sectors alone (see LOG_vEraseAll).
+ *   0x75000-0x7CFFF  primary discovery store, eight sectors
+ *                    (fr_app/Worker/MeshNetwork/DiscoveryStore.c). A primary
+ *                    keeps only MESH_MAX_NEIGHBORS tags in RAM and moves each
+ *                    one here once it is acked, so the herd a campaign can
+ *                    count is bounded by these 32 KB (1024 records, one more
+ *                    per lost ack) instead of by RAM. It
+ *                    is scratch for one campaign: nothing in it outlives the
+ *                    upload, so LOG_vEraseAll may wipe it and a unit that ran
+ *                    older firmware can hold old log text here - the store
+ *                    erases each sector before its first record. On such a
+ *                    unit the log's boot scan simply no longer looks here.
  *
  * The bootloader is unaffected: it only ever reads the scratchpad and the
  * metadata sector, both far below this boundary. */
 #define LOG_FLASH_START_ADDR       0x040000UL
 #define LORAWAN_NVM_SECTOR0_ADDR   0x07D000UL
 #define LORAWAN_NVM_SECTOR1_ADDR   0x07E000UL
-#define LOG_FLASH_END_ADDR         LORAWAN_NVM_SECTOR0_ADDR
+#define DISCOVERY_STORE_START_ADDR 0x075000UL
+#define DISCOVERY_STORE_END_ADDR   LORAWAN_NVM_SECTOR0_ADDR
+#define LOG_FLASH_END_ADDR         DISCOVERY_STORE_START_ADDR
 
 /* Everything at or above this address is persistent state that no log or
  * maintenance erase may touch: the DevNonce journal and, above it, the

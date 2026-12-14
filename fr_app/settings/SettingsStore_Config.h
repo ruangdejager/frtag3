@@ -13,7 +13,8 @@
  *   0x3D000             settings bank A               this file
  *   0x3E000             settings bank B               this file
  *   0x3F000             reserved                      this file
- *   0x40000 - 0x7CFFF   text log                      Log.h
+ *   0x40000 - 0x74FFF   text log                      Log.h
+ *   0x75000 - 0x7CFFF   primary discovery store       Log.h, DiscoveryStore.c
  *   0x7D000 - 0x7EFFF   LoRaWAN DevNonce journal      Log.h, LoRaWan.c
  *   0x7F000             flash self-test scratch       Flash_Config.h
  *

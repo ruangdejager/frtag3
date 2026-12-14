@@ -71,7 +71,7 @@ _Static_assert((LORAWAN_SESSION_MAX_MS / 1000U) + 5U <= LORAWAN_UPLINK_DEADLINE_
  * Same fields the basic-mode beacon carried, minus its packet type and
  * message id (LoRaWAN's FPort and FCnt do those jobs):
  *
- *   [0..3]   DeviceId      mesh device id (LORARADIO_u32GetUniqueId), so
+ *   [0..3]   DeviceId      mesh device id (LORARADIO_u32GetDeviceId), so
  *                          TTN data joins the mesh tables on the server
  *   [4..5]   BatMv
  *   [6]      flags         bit0 STILL (1 = still), bit1 GPS_VALID

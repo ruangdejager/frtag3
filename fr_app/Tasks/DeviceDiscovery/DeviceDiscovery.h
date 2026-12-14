@@ -328,8 +328,8 @@ _Static_assert(FRKERNEL_WAKE_WINDOW_MS <= APP_WAKEUP_BUFFER_MS,
  * durationS: whole-discovery wall time in seconds, measured by the caller
  * (DeviceDiscovery.c's u32CampaignStartMs) — not something Farmranger.c has
  * any way to know on its own. */
-#define DEVICE_DISCOVERY_bSendDiscoveryDataBin(items, size, durationS) \
-    FARMRANGER_bBLogData(items, size, durationS)
+#define DEVICE_DISCOVERY_bSendDiscoveryDataBin(pfGet, size, durationS) \
+    FARMRANGER_bBLogData(pfGet, size, durationS)
 
 /* ---- Production sleep state ---- */
 typedef enum {

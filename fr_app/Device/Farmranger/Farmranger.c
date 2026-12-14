@@ -32,7 +32,7 @@
 #include "flashLog.h"
 #include "str.h"
 #include "version_config.h"   /* VERSION_u32Get() — primary's own running version */
-#include "LoraRadio.h"        /* LORARADIO_u32GetUniqueId() — AT+BLOG header */
+#include "LoraRadio.h"        /* LORARADIO_u32GetDeviceId() — AT+BLOG header */
 #include "crc16.h"            /* AT+BLOG payload integrity */
 
 #include <stdlib.h>
@@ -133,9 +133,9 @@ static volatile uint16_t u16SimRxHead;      /* FrKernel task only */
 static volatile uint16_t u16SimRxTail;      /* RX task only       */
 
 /* Bytes per "@FR#" hex line on the way out. A whole AT+BLOG chunk
- * (FR_BLOG_RECS_PER_CHUNK records, 48 B) is 96 hex digits, well inside the
- * 255-byte DbgLog message. */
-#define FR_SIM_TX_HEX_BYTES     48U
+ * (FR_BLOG_RECS_PER_CHUNK records, 52 B at v4) is 104 hex digits, well inside
+ * the 255-byte DbgLog message. */
+#define FR_SIM_TX_HEX_BYTES     52U
 #endif
 
 /* Set from the fr9's ready line: true when it read "RDY,B", i.e. this logger
@@ -742,7 +742,7 @@ bool FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
 #endif
 
 /* Upper bound (ms) on waiting for one upload chunk to leave the wire. A chunk
- * is at most FR_BLOG_RECS_PER_CHUNK * FR_BLOG_RECORD_BYTES = 48 bytes, ~4 ms
+ * is at most FR_BLOG_RECS_PER_CHUNK * FR_BLOG_RECORD_BYTES = 52 bytes, ~5 ms
  * at 115200, so this only trips when USART1 is wedged. Without a bound such a
  * wait hangs the AppTask with the campaign sleep lock held, so the device
  * never reaches STOP2 again. */
@@ -785,10 +785,10 @@ bool FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
  * that FR_LOG_ROW_GAP_MS was tuned against and that the fr9's 128-byte
  * co-operatively-drained RX ring is known to survive. With v2's 22-byte
  * records that was 3 per chunk (66 B). v3's 24-byte records would make 3 a
- * 72-byte chunk, past the proven size, so it is 2 (48 B). Larger chunks would
- * be faster and are probably fine, but "fine" here means "does not overflow a
- * ring on the other board"; the extra chunks cost ~0.3 s on a full 120-node
- * campaign. */
+ * 72-byte chunk, past the proven size, so it is 2 (48 B; 52 B with v4's
+ * 26-byte records). Larger chunks would be faster and are probably fine, but
+ * "fine" here means "does not overflow a ring on the other board"; the extra
+ * chunks cost ~0.3 s on a full campaign. */
 #define FR_BLOG_RECS_PER_CHUNK  2U
 _Static_assert(FR_BLOG_RECS_PER_CHUNK * FR_BLOG_RECORD_BYTES <= 67U,
                "AT+BLOG chunk exceeds the in-flight size the fr9 RX ring is proven against");
@@ -818,7 +818,7 @@ static void FARMRANGER_vPackHeader(uint8_t *hdr, uint8_t u8Type, uint16_t count,
     hdr[0] = (uint8_t)FR_BLOG_FORMAT_VER;
     hdr[1] = u8Type;
     FARMRANGER_vPut16(&hdr[2], count);
-    FARMRANGER_vPut32(&hdr[4], LORARADIO_u32GetUniqueId());
+    FARMRANGER_vPut32(&hdr[4], LORARADIO_u32GetDeviceId());
     FARMRANGER_vPut32(&hdr[8], u32DurationS);
 }
 
@@ -832,7 +832,7 @@ static void FARMRANGER_vPackRow(uint8_t *rec, const MeshDiscoveredNeighbor_t *n)
     FARMRANGER_vPut32(&rec[8],  (uint32_t)n->i32LonUDeg);
     FARMRANGER_vPut16(&rec[12], (uint16_t)n->i16Rssi);
     FARMRANGER_vPut16(&rec[14], n->u16BatMv);
-    FARMRANGER_vPut16(&rec[16], n->u16BestRssiSrcId);
+    FARMRANGER_vPut16(&rec[16], (uint16_t)n->u32BestRssiSrcId);         /* low half */
     rec[18] = n->u8HopCount;
     rec[19] = n->u8Wave;
     rec[20] = n->u8FwPatch;
@@ -842,6 +842,7 @@ static void FARMRANGER_vPackRow(uint8_t *rec, const MeshDiscoveredNeighbor_t *n)
     rec[21] = (uint8_t)((n->u8MoveState ? 0x01U : 0x00U)
                       | (n->bGpsValid  ? 0x02U : 0x00U));
     FARMRANGER_vPut16(&rec[22], n->u16MoveCnt);     /* v3 */
+    FARMRANGER_vPut16(&rec[24], (uint16_t)(n->u32BestRssiSrcId >> 16)); /* v4 */
 }
 
 /* Queue a chunk and wait for it to leave the wire, then pause. Same shape as
@@ -908,7 +909,7 @@ static bool FARMRANGER_bBLogVerdict(void)
 
 /* One AT+BLOG attempt. `u16Len` and `u16Crc` come from the single pass the
  * caller already made over the table, so an attempt never re-folds the CRC. */
-static bool FARMRANGER_bBLogAttempt(const MeshDiscoveredNeighbor_t *neighbors,
+static bool FARMRANGER_bBLogAttempt(MeshNeighborGet_t pfGet,
                                     uint16_t count, uint16_t u16Len, uint16_t u16Crc,
                                     uint32_t u32DurationS)
 {
@@ -949,8 +950,15 @@ static bool FARMRANGER_bBLogAttempt(const MeshDiscoveredNeighbor_t *neighbors,
 
         while ((u16InChunk < FR_BLOG_RECS_PER_CHUNK) && (i < count))
         {
-            FARMRANGER_vPackRow(&au8Chunk[u16InChunk * FR_BLOG_RECORD_BYTES],
-                                &neighbors[i]);
+            MeshDiscoveredNeighbor_t tN;
+            if (!pfGet(i, &tN))
+            {
+                /* Stop mid-payload: the fr9 times the transfer out and
+                 * answers ERR, which is the honest outcome. */
+                DBG_LOG("BLogData: record %u unreadable - attempt abandoned\r\n", (unsigned)i);
+                return false;
+            }
+            FARMRANGER_vPackRow(&au8Chunk[u16InChunk * FR_BLOG_RECORD_BYTES], &tN);
             u16InChunk++;
             i++;
         }
@@ -964,13 +972,21 @@ static bool FARMRANGER_bBLogAttempt(const MeshDiscoveredNeighbor_t *neighbors,
     return FARMRANGER_bBLogVerdict();
 }
 
-bool FARMRANGER_bBLogData(MeshDiscoveredNeighbor_t *neighbors, uint16_t count,
+bool FARMRANGER_bBLogData(MeshNeighborGet_t pfGet, uint16_t count,
                           uint32_t u32DurationS)
 {
     uint8_t  au8Hdr[FR_BLOG_HDR_BYTES];
     uint8_t  au8Rec[FR_BLOG_RECORD_BYTES];
     uint16_t u16Len;
     uint16_t u16Crc;
+
+    if (count > FR_BLOG_MAX_RECORDS)
+    {
+        DBG_LOG("BLogData: %u records, fr9 takes %u - the last %u are not uploaded\r\n",
+                (unsigned)count, (unsigned)FR_BLOG_MAX_RECORDS,
+                (unsigned)(count - FR_BLOG_MAX_RECORDS));
+        count = (uint16_t)FR_BLOG_MAX_RECORDS;
+    }
 
     /* Pass 1: fold the CRC over exactly the bytes pass 2 will send. One record
      * buffer, so RAM use is constant in the neighbour count - the same reason
@@ -983,7 +999,15 @@ bool FARMRANGER_bBLogData(MeshDiscoveredNeighbor_t *neighbors, uint16_t count,
 
     for (uint16_t i = 0; i < count; i++)
     {
-        FARMRANGER_vPackRow(au8Rec, &neighbors[i]);
+        MeshDiscoveredNeighbor_t tN;
+        if (!pfGet(i, &tN))
+        {
+            DBG_LOG("BLogData: record %u of %u unreadable - upload abandoned\r\n",
+                    (unsigned)i, (unsigned)count);
+            EVTLOG(LOG_FRLOG_ERROR, 5);
+            return false;
+        }
+        FARMRANGER_vPackRow(au8Rec, &tN);
         u16Crc = CRC16_u16CcittUpdate(u16Crc, au8Rec, (uint16_t)FR_BLOG_RECORD_BYTES);
     }
 
@@ -992,7 +1016,7 @@ bool FARMRANGER_bBLogData(MeshDiscoveredNeighbor_t *neighbors, uint16_t count,
      * silence timeout, so each attempt is self-contained. */
     for (uint8_t u8Attempt = 1U; u8Attempt <= FR_LOG_ATTEMPTS; u8Attempt++)
     {
-        if (FARMRANGER_bBLogAttempt(neighbors, count, u16Len, u16Crc, u32DurationS))
+        if (FARMRANGER_bBLogAttempt(pfGet, count, u16Len, u16Crc, u32DurationS))
         {
             if (u8Attempt > 1U)
                 DBG_LOG("BLogData: upload OK on attempt %u\r\n", u8Attempt);

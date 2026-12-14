@@ -44,7 +44,18 @@
 #include "settings.h"        /* inService: persisted production-sleep state */
 
 /* ---- Private defines ---- */
-#define APP_TASK_STACK_SIZE     (configMINIMAL_STACK_SIZE * 10)
+/* x6 = 3 KB (was x10 = 5 KB). The x10 was sized for the campaign-end
+ * neighbour array, MESH_MAX_NEIGHBORS x 28 B = 2.8 KB on this stack, which the
+ * discovery store replaced with one record at a time. With it gone the deepest
+ * static path (objdump call graph + .su frames: FOTA distribute through a
+ * flash read whose timeout DBG_LOGs) is ~1.6 KB, and ~1.8 KB allowing for the
+ * LoRaMac callbacks and the AT+BLOG record getter the call graph cannot
+ * follow; newlib's tzset -> sscanf branch under strftime would add ~1 KB but
+ * only runs with a TZ environment variable, which nothing sets. 3 KB leaves
+ * about 1.2 KB over that. The campaign-end log line
+ * reports the low-water mark (osThreadGetStackSpace) so the field can confirm
+ * it; configCHECK_FOR_STACK_OVERFLOW 2 catches an overrun on the bench. */
+#define APP_TASK_STACK_SIZE     (configMINIMAL_STACK_SIZE * 6)
 
 /* ---- CMSIS-RTOS v2 objects ---- */
 static osEventFlagsId_t  xDiscoveryEventFlags;
@@ -120,7 +131,7 @@ static void DEVICE_DISCOVERY_vRunKernelSession(void);
  * draw from a task other than the radio task. */
 static void DEVICE_DISCOVERY_vSeedRand(void)
 {
-    srand((unsigned int)(MESHNETWORK_u32Random() ^ LORARADIO_u32GetUniqueId()));
+    srand((unsigned int)(MESHNETWORK_u32Random() ^ LORARADIO_u32GetRadioId()));
 }
 
 /* --------------------------------------------------------------------------
@@ -335,7 +346,7 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
         FOTA_vDropStalePrep();
 
         DBG_LOG("DeviceDiscovery %X: Woke up for discovery.\r\n",
-            LORARADIO_u32GetUniqueId());
+            LORARADIO_u32GetDeviceId());
 
         /* Wake buffer + kernel connect window (kernelV2). The buffer is the
          * quiet part of every wake - no DReq goes out until it has passed on
@@ -363,7 +374,7 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
             if (FRKERNEL_bIsActive())
             {
                 DBG_LOG("DeviceDiscovery %X: kernel connected in wake window - skipping this campaign\r\n",
-                    LORARADIO_u32GetUniqueId());
+                    LORARADIO_u32GetDeviceId());
                 goto kernel_session;
             }
         }
@@ -488,6 +499,13 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
                 for (;;)
                 {
                     osDelay(500);
+
+                    /* Acked tags leave the RAM table for the discovery store
+                     * here, within one poll of their D-Ack, so its 24 slots
+                     * stay free for tags still waiting to be acked. On this
+                     * task, not the MeshTx task that acks them, because the
+                     * flash work would otherwise land in the TX schedule. */
+                    MESHNETWORK_vSpillAckedNeighbors();
 
                     uint32_t tNow           = osKernelGetTickCount();
                     uint32_t tMeshLastBeacon = MESHNETWORK_u32GetLastBeaconHeardTick();
@@ -755,7 +773,7 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
              * TimeSync (RTC + any mode/interval/gps change + staged firmware)
              * - the report itself went out over LoRaWAN before the wake. */
             DBG_LOG("DeviceDiscovery %X: Secondary waiting for timesync (%s).\r\n",
-                LORARADIO_u32GetUniqueId(),
+                LORARADIO_u32GetDeviceId(),
                 (eWakeMode == DISCOVERY_MODE_LORAWAN) ? "lorawan" : "advanced");
 
             osThreadFlagsClear(DEVICE_DISCOVERY_NOTIFY_TIMESYNC |
@@ -868,7 +886,7 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
             if (bTimeSync)
             {
                 DBG_LOG("DeviceDiscovery: Secondary %04X: TimeSync received\r\n",
-                    LORARADIO_u32GetUniqueId());
+                    LORARADIO_u32GetDeviceId());
 
                 /* If armed (this wake's TimeSync auto-arm, or a still-armed
                  * leftover from a prior wake), the primary may follow this
@@ -880,7 +898,7 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
                 if (FOTA_bAcceptanceArmed())
                 {
                     DBG_LOG("DeviceDiscovery: Secondary %04X: armed - waiting up to %u ms for OtaPrep\r\n",
-                        LORARADIO_u32GetUniqueId(), APP_OTA_PREP_WAIT_MS);
+                        LORARADIO_u32GetDeviceId(), APP_OTA_PREP_WAIT_MS);
 
                     uint32_t u32WaitStart = osKernelGetTickCount();
                     while (((osKernelGetTickCount() - u32WaitStart) < APP_OTA_PREP_WAIT_MS) &&
@@ -898,7 +916,7 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
             }
             else
                 DBG_LOG("DeviceDiscovery: Secondary %04X: campaign end (silence/cap)\r\n",
-                    LORARADIO_u32GetUniqueId());
+                    LORARADIO_u32GetDeviceId());
 
             /* Closed BEFORE the stop below, so a DReq that arrives in between
              * cannot start a fresh episode behind it. From here until the next
@@ -923,7 +941,7 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
          * Discovery complete — log and upload (primary only)
          * ---------------------------------------------------------------- */
         DBG_LOG("DeviceDiscovery %X: Discovery complete.\r\n",
-            LORARADIO_u32GetUniqueId());
+            LORARADIO_u32GetDeviceId());
 
         /* Whole-discovery duration, wake to here — see u32CampaignStartMs
          * above. Passed to the fr9 in the AT+BLOG header. */
@@ -963,43 +981,51 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
              * settings, TimeSync, firmware) runs the same in both modes. */
             const bool bUpload = (eWakeMode == DISCOVERY_MODE_ADVANCED);
 
-            MeshDiscoveredNeighbor_t tNeighbors[MESH_MAX_NEIGHBORS];
             uint16_t u16NeighborCount = 0;
 
             if (!bUpload)
             {
                 /* nothing to report */
             }
-            else if (MESHNETWORK_bGetDiscoveredNeighbors(tNeighbors, MESH_MAX_NEIGHBORS,
-                                                         &u16NeighborCount))
+            else
             {
-                DBG_LOG("DeviceDiscovery %X: Final UNION: %u neighbors.\r\n",
-                    LORARADIO_u32GetUniqueId(), u16NeighborCount);
+                /* Write what is still in the RAM table to the discovery store
+                 * and freeze the union: from here on it is read back from the
+                 * NOR one record at a time, here for the log and twice per
+                 * AT+BLOG attempt, so no step needs it all in RAM. */
+                MESHNETWORK_vFinalizeDiscovered();
+                u16NeighborCount = MESHNETWORK_u16GetNeighborCount();
+
+                DBG_LOG("DeviceDiscovery %X: Final UNION: %u neighbors, AppTask stack free %lu B.\r\n",
+                    LORARADIO_u32GetDeviceId(), u16NeighborCount,
+                    (unsigned long)osThreadGetStackSpace(osThreadGetId()));
                 EVTLOG(LOG_DISCOVERY_COUNT, u16NeighborCount);
                 for (uint16_t i = 0; i < u16NeighborCount; i++)
                 {
+                    MeshDiscoveredNeighbor_t tN;
+                    if (!MESHNETWORK_bGetDiscoveredNeighbor(i, &tN))
+                    {
+                        DBG_LOG("DeviceDiscovery %X: neighbour %u of %u unreadable.\r\n",
+                            LORARADIO_u32GetDeviceId(), (unsigned)i, (unsigned)u16NeighborCount);
+                        break;
+                    }
                     /* RssiSrc: the node whose DReq gave this neighbour its
                      * reported RSSI — 0 if that neighbour's firmware predates
                      * the field. Together with RSSI it says where the tag's
                      * good path actually is, which hop count alone does not. */
-                    DBG_LOG("  ID:%X  Hops:%X  Wave:%d  RSSI:%d  RssiSrc:%04X  Bat:%d  Move:%u  MoveCnt:%u  Lat:%ld  Lon:%ld  FwPatch:%u\r\n",
-                        tNeighbors[i].u32DeviceId,
-                        tNeighbors[i].u8HopCount,
-                        tNeighbors[i].u8Wave,
-                        tNeighbors[i].i16Rssi,
-                        tNeighbors[i].u16BestRssiSrcId,
-                        tNeighbors[i].u16BatMv,
-                        (unsigned)tNeighbors[i].u8MoveState,
-                        (unsigned)tNeighbors[i].u16MoveCnt,
-                        tNeighbors[i].bGpsValid ? (long)tNeighbors[i].i32LatUDeg : 0L,
-                        tNeighbors[i].bGpsValid ? (long)tNeighbors[i].i32LonUDeg : 0L,
-                        tNeighbors[i].u8FwPatch);
+                    DBG_LOG("  ID:%X  Hops:%X  Wave:%d  RSSI:%d  RssiSrc:%08lX  Bat:%d  Move:%u  MoveCnt:%u  Lat:%ld  Lon:%ld  FwPatch:%u\r\n",
+                        tN.u32DeviceId,
+                        tN.u8HopCount,
+                        tN.u8Wave,
+                        tN.i16Rssi,
+                        (unsigned long)tN.u32BestRssiSrcId,
+                        tN.u16BatMv,
+                        (unsigned)tN.u8MoveState,
+                        (unsigned)tN.u16MoveCnt,
+                        tN.bGpsValid ? (long)tN.i32LatUDeg : 0L,
+                        tN.bGpsValid ? (long)tN.i32LonUDeg : 0L,
+                        tN.u8FwPatch);
                 }
-            }
-            else
-            {
-                DBG_LOG("DeviceDiscovery %X: Error retrieving neighbor table.\r\n",
-                    LORARADIO_u32GetUniqueId());
             }
 
             /* ---- Logger session (fr9 Farmranger board) ----
@@ -1046,20 +1072,20 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
                 if (!bLoggerUp)
                 {
                     DBG_LOG("DeviceDiscovery %X: Logger connect FAILED (no RDY) - upload skipped.\r\n",
-                        LORARADIO_u32GetUniqueId());
+                        LORARADIO_u32GetDeviceId());
                 }
                 else if (bUpload)
                 {
                     DBG_LOG("DeviceDiscovery %X: Logger connected (binary upload).\r\n",
-                        LORARADIO_u32GetUniqueId());
+                        LORARADIO_u32GetDeviceId());
 
-                    bLogOk = DEVICE_DISCOVERY_bSendDiscoveryDataBin(tNeighbors, u16NeighborCount,
-                        u32CampaignDurationS);
+                    bLogOk = DEVICE_DISCOVERY_bSendDiscoveryDataBin(MESHNETWORK_bGetDiscoveredNeighbor,
+                        u16NeighborCount, u32CampaignDurationS);
                 }
                 else
                 {
                     DBG_LOG("DeviceDiscovery %X: Logger connected (LoRaWAN mode - no upload).\r\n",
-                        LORARADIO_u32GetUniqueId());
+                        LORARADIO_u32GetDeviceId());
                 }
 
                 if (!bUpload)
@@ -1067,10 +1093,10 @@ void DEVICE_DISCOVERY_vAppTask(void *pvParameters)
                     /* no upload attempted */
                 }
                 else if (bLogOk)
-                    DBG_LOG("DeviceDiscovery %X: Log SUCCESS.\r\n", LORARADIO_u32GetUniqueId());
+                    DBG_LOG("DeviceDiscovery %X: Log SUCCESS.\r\n", LORARADIO_u32GetDeviceId());
                 else
                 {
-                    DBG_LOG("DeviceDiscovery %X: Log FAILED.\r\n", LORARADIO_u32GetUniqueId());
+                    DBG_LOG("DeviceDiscovery %X: Log FAILED.\r\n", LORARADIO_u32GetDeviceId());
                     osDelay(2000);
                 }
 

@@ -81,7 +81,7 @@ bool     FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
  *     u8   format version    (FR_BLOG_FORMAT_VER)
  *     u8   record type       (FR_BLOG_TYPE_ADVANCED; 1 was basic, retired)
  *     u16  record count
- *     u32  this primary's own device id (LORARADIO_u32GetUniqueId())
+ *     u32  this primary's own device id (LORARADIO_u32GetDeviceId())
  *     u32  discovery duration, seconds — wall time from this wake's first
  *          DBG_LOG to "Discovery complete" (see DeviceDiscovery.c's
  *          u32CampaignStartMs).
@@ -102,6 +102,16 @@ bool     FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
  * same fr9 firmware. An fr9 older than that change rejects v3 outright, so a
  * frtag3 primary needs it.
  *
+ * v4 appends u16 rssiSrcHi, the high half of the RSSI source id, at bytes
+ * 24..25, making a record 26 bytes; the first 24 bytes are v3's unchanged and
+ * [16..17] still holds the low half. The source id became the full 32-bit
+ * device id when the device id became the serial number, whose low half alone
+ * cannot tell primary N from tag N (31000001 and 31F00001). The fr9 rebuilds
+ * the 32-bit id as lo | hi << 16; a high half of 0 means only the low 16 bits
+ * reached the primary (an older peer on the path). Same rule as v3: an fr9
+ * that does not know v4 rejects it, so a frtag3 primary on this firmware needs
+ * an fr9 that decodes v4.
+ *
  * Records are FR_BLOG_RECORD_BYTES; the type selects the decode. Type 1
  * (basic mode) is retired with basic mode itself: LoRaWAN mode, which took
  * over its setting value, uploads nothing through the primary, so no v2.5+
@@ -113,10 +123,20 @@ bool     FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
  *
  * Flags byte: bit0 = MoveState, bit1 = GpsValid.
  * ------------------------------------------------------------------------- */
-#define FR_BLOG_FORMAT_VER      3U
+#define FR_BLOG_FORMAT_VER      4U
 #define FR_BLOG_TYPE_ADVANCED   0U
 #define FR_BLOG_HDR_BYTES       12U
-#define FR_BLOG_RECORD_BYTES    24U
+#define FR_BLOG_RECORD_BYTES    26U
+
+/* Most records one upload carries. The fr9 refuses a campaign claiming more
+ * than its FRTAGDISC_MAX_RECORDS (frtag_disc.h in fr9_application) outright,
+ * so a primary that counted more uploads the first FR_BLOG_MAX_RECORDS and
+ * says so in the log, rather than losing the whole campaign. 512 matches the
+ * fr9 from the release that raised its cap from 64; an fr9 older than that
+ * still refuses anything over 64. The discovery store can hold more
+ * (DISCSTORE_CAPACITY), but D-Ack airtime (12 tags per 4 s) puts the herd one
+ * campaign can ack well below 512 anyway. */
+#define FR_BLOG_MAX_RECORDS     512U
 
 /* True when the fr9's ready line advertised binary-upload support ("RDY,B").
  * Meaningful only after a successful FARMRANGER_bDeviceOn(); false before
@@ -128,8 +148,15 @@ bool     FARMRANGER_bLoggerSupportsBinary(void);
  * failed — there is no CSV fallback, so that campaign is lost.
  *
  * u32DurationS: whole-discovery wall time in seconds, the caller's own
- * measurement (Farmranger.c has no notion of when a campaign started). */
-bool     FARMRANGER_bBLogData(MeshDiscoveredNeighbor_t *neighbors, uint16_t count,
+ * measurement (Farmranger.c has no notion of when a campaign started).
+ *
+ * pfGet supplies record 0..count-1, read in order, twice per attempt (once to
+ * fold the CRC, once to send). The union no longer fits in RAM - it is read
+ * back from the discovery store on the NOR one record at a time
+ * (MESHNETWORK_bGetDiscoveredNeighbor) - so this never holds more than one
+ * chunk. A record that cannot be read fails the attempt rather than sending a
+ * payload whose CRC was folded over different bytes. */
+bool     FARMRANGER_bBLogData(MeshNeighborGet_t pfGet, uint16_t count,
                               uint32_t u32DurationS);
 
 /* ---- Firmware-file pull (OTA acquire, see Worker/OtaUpdate) ----

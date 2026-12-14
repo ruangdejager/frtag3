@@ -229,8 +229,32 @@ class, unit number. Class F is a primary (the fr9 radio add-on, `31F00001`..`31F
 other class is a secondary (the tag, counted straight through `31000001`..`31EFFFFF`), so a
 primary never carries a tag serial. The first tag is `31000001`, the first primary `31F00001`.
 The firmware refuses to write any other form, or a serial whose class does not match the
-ROLE_BIT0 strap (`IDENTITY_SET_WRONG_ROLE`), but reads any CRC-valid record. The production
-station allocates from the series of its `-Role`.
+ROLE_BIT0 strap (`IDENTITY_SET_WRONG_ROLE`), but reads any CRC-valid record.
+The serial is the unit's device id (`LORARADIO_u32GetDeviceId`): what it beacons, what the
+primary reports to the fr9 and the server, what FOTA and FrKernel address; a unit without a
+serial falls back to its radio id (`LORARADIO_u32GetRadioId`, derived from the UID), which
+stays what `N`, the kernel `i`/`n` lines and the production station check. The 16-bit short
+id is the device id's low half, so tag N and primary N share one (31000001 / 31F00001); it
+survives only where older peers read it (beacon msg id, DreqId, legacy 16-bit matching). The
+DReq sender and the beacon's RSSI source carry the high half in appended fields, so the RSSI
+source reaches the server as the full 32-bit id (AT+BLOG v4, which the fr9 must decode).
+That widened the neighbour structs to 28 B. The production station allocates from the series
+of its `-Role`.
+
+A primary's RAM neighbour table holds only `MESH_MAX_NEIGHBORS` (24) tags, the ones still
+waiting for their ack. A tag moves to the discovery store as soon as it has been listed in a
+D-Ack (`MESHNETWORK_vSpillAckedNeighbors`, on the AppTask's 500 ms wave poll; the parser task
+also spills when the table is full): `fr_app/Worker/MeshNetwork/DiscoveryStore.c`, NOR
+0x75000-0x7CFFF, 32 KB = 1024 records, carved off the top of the text log. A tag that beacons
+again after moving (lost ack) is taken back into RAM and its record dropped from the live set
+(a RAM bitmap, so a slot is spent per round trip but nothing is rewritten); a RAM bloom filter
+keeps that lookup off the flash for unknown tags. At campaign end
+`MESHNETWORK_vFinalizeDiscovered` moves the rest, freezes the union and dedupes it
+(`DISCSTORE_u16Exclude`, `DISCSTORE_u16Dedupe`) so no tag id reaches the fr9 twice even if a
+flash access failed mid-campaign; the log lines and AT+BLOG then stream it back one record at a time
+(`MESHNETWORK_bGetDiscoveredNeighbor`). The store is per-campaign scratch, never read after a
+reboot. AT+BLOG carries at most `FR_BLOG_MAX_RECORDS` (512, the fr9's `FRTAGDISC_MAX_RECORDS`
+from the release that raised it from 64); a bigger union is uploaded short, with a log line.
 
 Production sleep is persisted: `Settings_EE.inService` is false until a secondary is woken by
 solar or a shake, and kernel `P` clears it again. Every boot holds the MCU awake for

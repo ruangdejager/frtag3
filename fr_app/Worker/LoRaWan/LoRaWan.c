@@ -640,7 +640,7 @@ static bool LORAWAN_bStartJoin(void)
 
 static uint8_t LORAWAN_u8BuildReport(uint8_t *p)
 {
-    uint32_t u32Id  = LORARADIO_u32GetUniqueId();
+    uint32_t u32Id  = LORARADIO_u32GetDeviceId();
     uint16_t u16Bat = BAT_u16GetVoltage();
     uint8_t  u8Flags = (MOVE_eGetState() == MOVE_STATE_STILL) ? LORAWAN_REPORT_FLAG_STILL : 0U;
 

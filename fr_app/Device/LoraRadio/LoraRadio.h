@@ -67,12 +67,26 @@ bool     LORARADIO_bTxPacket(LoraRadio_Packet_t *packet);
 bool     LORARADIO_bTxPacketWait(LoraRadio_Packet_t *packet, uint32_t timeoutMs);
 
 void     LORARADIO_vRadioTask(void *arg);
-/* This tag's 32-bit radio id: wafer number and lot hash in the high half, the
- * original 16-bit id in the low half. See the comment above the definition in
- * LoraRadio.c for the layout and why. Never 0 and never 0xFFFFFFFF. */
-uint32_t LORARADIO_u32GetUniqueId(void);
+/* This tag's 32-bit radio id, derived from the silicon: wafer number and lot
+ * hash in the high half, the original 16-bit id in the low half. See the
+ * comment above the definition in LoraRadio.c for the layout and why. Never 0
+ * and never 0xFFFFFFFF. Fixed for the life of the die, so it is what binds a
+ * serial number to a unit (Identity) and what the production station checks;
+ * it is not what the unit is called on the air - see LORARADIO_u32GetDeviceId. */
+uint32_t LORARADIO_u32GetRadioId(void);
 
-/* The legacy 16-bit id, i.e. the low half of LORARADIO_u32GetUniqueId(). Only
+/* The id this unit goes by on the air and on the server: its serial number
+ * when it has one, its radio id otherwise. Every place that names this unit
+ * to a peer, the fr9 or the backend uses this one. Never 0, never 0xFFFFFFFF,
+ * never a high half of 0. */
+uint32_t LORARADIO_u32GetDeviceId(void);
+
+/* Hand in the serial number (Identity does, at boot and after kernel 'N'), or 0
+ * for none. The caller only passes a serial that passed
+ * IDENTITY_bSerialFormatOk, whose high half is never 0. */
+void     LORARADIO_vSetDeviceId(uint32_t u32Serial);
+
+/* The legacy 16-bit id, i.e. the low half of LORARADIO_u32GetDeviceId(). Only
  * for the places that are 16 bits on the air and must stay so for older peers:
  * the top half of mesh message ids and DReq ids, and the DReq sender id. Never
  * use it to decide whether a packet is addressed to this tag. */
@@ -84,7 +98,7 @@ uint16_t LORARADIO_u16GetShortId(void);
  * most that can be said - exactly the match every tag made before the id was widened. */
 bool     LORARADIO_bSameDevice(uint32_t u32A, uint32_t u32B);
 
-/* LORARADIO_bSameDevice(u32Id, LORARADIO_u32GetUniqueId()). */
+/* LORARADIO_bSameDevice(u32Id, LORARADIO_u32GetDeviceId()). */
 bool     LORARADIO_bIsOwnId(uint32_t u32Id);
 
 /* Switch channel noise-floor sampling on or off. Off by default, and left off

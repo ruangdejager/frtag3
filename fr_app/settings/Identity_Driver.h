@@ -21,7 +21,8 @@
 #define IDENTITY_DRIVER_bNorWrite(addr, src, len)   FLASH_vPageWrite((addr), (src), (len))
 #define IDENTITY_DRIVER_bNorEraseSector(addr)       FLASH_vSectorErase(addr)
 
-#define IDENTITY_DRIVER_u32GetRadioId()             LORARADIO_u32GetUniqueId()
+#define IDENTITY_DRIVER_u32GetRadioId()             LORARADIO_u32GetRadioId()
+#define IDENTITY_DRIVER_vSetDeviceId(u32Serial)     LORARADIO_vSetDeviceId(u32Serial)
 #define IDENTITY_DRIVER_vGetUid96(pau32Uid)         LORARADIO_DRIVER_vGetUid96(pau32Uid)
 
 /* Role strap as read once at boot - the serial's class digit must match it. */

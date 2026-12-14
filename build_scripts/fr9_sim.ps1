@@ -146,21 +146,25 @@ function Get-I16([byte[]] $b, [int] $o) { $v = Get-U16 $b $o; if ($v -ge 0x8000)
 function Get-U32([byte[]] $b, [int] $o) { return [BitConverter]::ToUInt32($b, $o) }
 function Get-I32([byte[]] $b, [int] $o) { return [BitConverter]::ToInt32($b, $o) }
 
-# Print an AT+BLOG payload. Layout: Farmranger.h (FR_BLOG_*), v3 - a 12-byte
-# header (ver, type, count u16, primary id u32, duration s u32) and 24-byte
-# records.
+# Print an AT+BLOG payload. Layout: Farmranger.h (FR_BLOG_*) - a 12-byte
+# header (ver, type, count u16, primary id u32, duration s u32), then 24-byte
+# records (v3) or 26-byte ones (v4: the RSSI source id's high half appended at
+# 24..25, so "via" is the full 32-bit device id).
 function Show-Blog([byte[]] $p) {
     if ($p.Length -lt 12) { Write-Out "BLOG: payload too short for a header ($($p.Length) B)" 'Red'; return }
     $count = Get-U16 $p 2
+    $recLen = $(if ($p[0] -ge 4) { 26 } else { 24 })
     Write-Out ("BLOG: format v{0} type {1}, {2} record(s), primary {3:X8}, discovery {4} s" -f `
         $p[0], $p[1], $count, (Get-U32 $p 4), (Get-U32 $p 8)) 'Green'
     for ($i = 0; $i -lt $count; $i++) {
-        $o = 12 + 24 * $i
-        if ($o + 24 -gt $p.Length) { Write-Out "BLOG: record $i truncated" 'Red'; break }
+        $o = 12 + $recLen * $i
+        if ($o + $recLen -gt $p.Length) { Write-Out "BLOG: record $i truncated" 'Red'; break }
         $flags = $p[$o + 21]
-        Write-Out ("  [{0}] id {1:X8}  lat {2,11:F6} lon {3,11:F6}  rssi {4} dBm  bat {5} mV  via {6:X4} hops {7} wave {8} fw .{9}  {10} gps={11} moves {12}" -f `
+        $via = [uint32](Get-U16 $p ($o + 16))
+        if ($recLen -ge 26) { $via = $via -bor ([uint32](Get-U16 $p ($o + 24)) -shl 16) }
+        Write-Out ("  [{0}] id {1:X8}  lat {2,11:F6} lon {3,11:F6}  rssi {4} dBm  bat {5} mV  via {6:X8} hops {7} wave {8} fw .{9}  {10} gps={11} moves {12}" -f `
             $i, (Get-U32 $p $o), ((Get-I32 $p ($o + 4)) / 1e6), ((Get-I32 $p ($o + 8)) / 1e6),
-            (Get-I16 $p ($o + 12)), (Get-U16 $p ($o + 14)), (Get-U16 $p ($o + 16)),
+            (Get-I16 $p ($o + 12)), (Get-U16 $p ($o + 14)), $via,
             $p[$o + 18], $p[$o + 19], $p[$o + 20],
             $(if ($flags -band 1) { 'still' } else { 'moving' }), [int](($flags -band 2) -ne 0),
             (Get-U16 $p ($o + 22))) 'Green'

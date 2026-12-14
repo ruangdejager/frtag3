@@ -62,7 +62,7 @@
  *   [3]      0x01  format version; later versions only add fields before the
  *                  CRC, so a meter must accept longer frames and ignore what
  *                  it does not know
- *   [4..7]   u32   tag id, LORARADIO_u32GetUniqueId()
+ *   [4..7]   u32   tag id, LORARADIO_u32GetDeviceId()
  *   [8..9]   u16   sequence, +1 per TX, wraps; restarts at 0 only on a reset
  *                  (it carries on across B entries within one boot)
  *   [10]     i8    configured TX power, dBm (TX_OUTPUT_POWER)

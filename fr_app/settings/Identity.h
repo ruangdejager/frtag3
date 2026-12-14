@@ -10,6 +10,11 @@
  * 8 hex digits, hardware version / revision / product class / unit number -
  * format in Identity_Config.h. Primaries (radio add-on) and secondaries (tag)
  * draw from separate series: 0x3RFnnnnn and 0x3R000001..0x3REFFFFF.
+ *
+ * Once set, the serial is also the unit's device id on the air and on the
+ * server (beacon, D-Ack, FOTA, AT+BLOG, LoRaWAN report, FrKernel presence):
+ * Identity hands it to LORARADIO_vSetDeviceId whenever its status changes. A
+ * unit with no serial goes by its radio id - see LORARADIO_u32GetDeviceId.
  */
 
 #ifndef SETTINGS_IDENTITY_H_

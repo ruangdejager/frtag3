@@ -990,7 +990,7 @@ static void CON_vTask(void *arg)
     DBGLOG_vMuteVerboseUart(true);
 
     _DBG_("\r\n==== FrKernel console (kernelV2) - console id %04" PRIX32 " ====\r\n",
-          LORARADIO_u32GetUniqueId());
+          LORARADIO_u32GetDeviceId());
     CON_vHelp();
     CON_vPrompt();
 

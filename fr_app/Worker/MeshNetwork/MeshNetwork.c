@@ -40,6 +40,7 @@
 #include "Movement.h"
 #include "RadioTestMode.h"   /* RSSI test gates */
 #include "FrKernel.h"        /* kernelV2 exclusivity gate */
+#include "DiscoveryStore.h"  /* primary's union beyond the RAM table */
 
 /* ---- DBeacon flags byte (byte 15) ---- */
 #define MESH_BEACON_FLAG_STILL      0x01U   /* bit0: 1 = still, 0 = moving */
@@ -47,6 +48,7 @@
 #define MESH_BEACON_FLAG_RSSI_SRC   0x04U   /* bit2: 1 = best-RSSI src id present */
 #define MESH_BEACON_FLAG_ID_HI      0x08U   /* bit3: 1 = device id high half present */
 #define MESH_BEACON_FLAG_MOVE_CNT   0x10U   /* bit4: 1 = daily move trigger count present */
+#define MESH_BEACON_FLAG_RSSI_SRC_HI 0x20U  /* bit5: 1 = best-RSSI src id high half present */
 
 /* DBeacon on-wire sizes.
  *
@@ -70,8 +72,20 @@
  *                                the above is present — the originator's
  *                                high-activity trigger count since its local
  *                                midnight, MOVE_u16GetDailyTriggerCount)
+ *   [+0..+1]  u16BestRssiSrcHi  (only if RSSI_SRC_HI, which is only set with
+ *                                RSSI_SRC; straight after whatever of the
+ *                                above is present)
  *
- * Longest frame: 17 + 8 GPS + 2 src + 2 id hi + 2 move count = 31 bytes.
+ * Longest frame: 17 + 8 GPS + 2 src + 2 id hi + 2 move count + 2 src hi
+ * = 33 bytes.
+ *
+ * The src id is split the same way as the device id, for the same reason. It
+ * was 16 bits when that was the whole id; since the device id became the
+ * serial number, the low half alone no longer tells a primary from a tag (tag
+ * 31000001 and primary 31F00001 are both 0001), so the high half rides at the
+ * very end under its own flag and an older decoder ignores it. A src whose
+ * high half never reached us (an older DReq sender or beacon forwarder) stays
+ * 16 bits with a high half of 0, which is what it always was.
  *
  * A decoder that sees fewer than MESH_BEACON_LEN_BASE bytes (an older peer
  * that hasn't been updated yet) still parses cleanly — see the length-guarded
@@ -87,7 +101,8 @@
  * The device id high half follows the same rule, for the same reason. A beacon
  * never carried its sender's id as a field: the receiver took the top half of
  * BeaconMsgId, which is the 16-bit id. Widening the id to 32 bits (see
- * LORARADIO_u32GetUniqueId) needs only the other 16 bits on the wire, so they
+ * LORARADIO_u32GetDeviceId - the serial number once the unit has one, the
+ * radio id until then) needs only the other 16 bits on the wire, so they
  * ride at the very end under their own flag. An older decoder ignores both the
  * flag bit and the two trailing bytes and keeps reading the 16-bit id, which is
  * still the low half of the 32-bit one. An older FORWARDER re-encodes from its
@@ -106,13 +121,19 @@
  *   [1..4]   DreqId          (origin primary's 16-bit id in the top half)
  *   [5]      SenderHopCount
  *   [6]      WaveCnt
- *   [7..8]   u16SenderId     (this hop's own device id — see below)
+ *   [7..8]   u16SenderId     (low half of this hop's own device id — see below)
+ *   [9..10]  u16SenderIdHi   (high half of the same id)
  *
- * Both ids here are the legacy 16-bit id (LORARADIO_u16GetShortId), on purpose:
- * DreqId and the sender id only ever name a primary or a relaying neighbour,
- * and are used to say "same campaign" and "who was loudest", not to address a
- * tag. Widening them would change the DReq layout that every older peer reads
- * at fixed offsets.
+ * DreqId keeps the legacy 16-bit id (LORARADIO_u16GetShortId) in its top half:
+ * it only names a campaign, every older peer reads it at a fixed offset, and
+ * the one place that compares it with our own id is limited to primaries (see
+ * MESHNETWORK_vHandleDReq), which never share a low half with each other.
+ *
+ * The sender id is the full 32-bit device id, split so that an older peer still
+ * finds the 16 bits it always read at [7..8] and never looks past them. It has
+ * to be full width: it ends up on the server as the RSSI source (beacon
+ * RSSI_SRC, AT+BLOG), and since the device id became the serial number the low
+ * half alone cannot tell primary N from tag N.
  *
  * The sender id is what makes a beacon's best-RSSI source reportable. DreqId
  * names the primary that STARTED the campaign, and every relay re-emits it
@@ -123,9 +144,13 @@
  *
  * Length-gated like every other field in this protocol: an older peer's 7-byte
  * DReq is still accepted (the floor is MESH_DREQ_LEN_BASE) and reports a sender
- * of 0 = unknown, and an older peer accepts a 9-byte DReq and ignores [7..8]. */
+ * of 0 = unknown, and an older peer accepts a 9-byte DReq and ignores [7..8].
+ * A 9-byte DReq (a sender on firmware before the high half) gives a sender id
+ * with a high half of 0, i.e. "only the 16 bits are known". Every peer back to
+ * frtag2 2.1.x only checks a minimum length, so the two extra bytes are safe. */
 #define MESH_DREQ_LEN_BASE          7U
 #define MESH_DREQ_LEN_SRC           9U
+#define MESH_DREQ_LEN_SRC_HI        11U
 
 /* Maximum age of a GPS fix that may be stamped into an originated beacon.
  * The GPS pre-trigger fires DEVICE_DISCOVERY_GPS_PRETRIGGER_S (180 s) before
@@ -179,20 +204,30 @@ static osMutexId_t        xRoleMutex           = NULL;
 static ForwardRing_t    tForwardRing;
 static NeighborEntry_t  tNeighborTable[MESH_MAX_NEIGHBORS];
 static uint16_t         u16NeighborCount      = 0;
+/* Serialises everything that moves an entry between the RAM table and the
+ * discovery store, and every DiscoveryStore call: the parser task's spills and
+ * take-backs, and the AppTask's reset, final spill and upload reads. Never
+ * taken inside xNeighborTableMutex. */
+static osMutexId_t      xNeighborSpillMutex   = NULL;
+/* Set by MESHNETWORK_vFinalizeDiscovered once the union has been written out
+ * for the upload; cleared by MESHNETWORK_vClearDiscoveredNeighbors. */
+static volatile bool    bUnionFrozen          = false;
+/* Highest u8DreqWaveDiscovered of any tag in the union, RAM or store. Kept as
+ * it goes because the store is not scanned for it. */
+static uint8_t          u8MaxWaveDiscovered   = 0U;
+/* Spilled tags that beaconed again and were taken back, this campaign. */
+static uint16_t         u16StatTakenBack      = 0U;
 static uint32_t         tLastBeaconHeardTick  = 0;
 
-/* RAM tripwires. The linked image leaves 8 bytes of the 64K RAM region, so a
- * field added to either of these structs that spills past the padding it was
- * meant to fit in costs 120x and fails the link with "region RAM overflowed" —
- * an error that points at the linker, not at the struct that caused it. These
- * name the cause instead. Update the expected size ONLY together with a
- * measured .bss figure showing the growth fits. */
-_Static_assert(sizeof(NeighborEntry_t) == 24,
-               "NeighborEntry_t grew: 120 entries x each added byte comes out of "
-               "8 bytes of free RAM. Fit new fields in the tail padding.");
-_Static_assert(sizeof(MeshDiscoveredNeighbor_t) == 24,
-               "MeshDiscoveredNeighbor_t grew: DeviceDiscovery stack-allocates "
-               "120 of these.");
+/* Size tripwires. NeighborEntry_t is also the discovery store's record body
+ * (DiscoveryStore_Config.h checks that it fits); MeshDiscoveredNeighbor_t is
+ * what the upload reads one at a time. Update the expected sizes only together
+ * with the record layout and a measured .bss figure. */
+_Static_assert(sizeof(NeighborEntry_t) == 28,
+               "NeighborEntry_t changed size: check the discovery store record "
+               "and the RAM budget.");
+_Static_assert(sizeof(MeshDiscoveredNeighbor_t) == 28,
+               "MeshDiscoveredNeighbor_t changed size.");
 /* A full D-Ack must fit one TX queue item. 10 header bytes + 4 per id; the
  * queue silently refuses anything longer (see MESHNETWORK_bSendPacketDelayed),
  * which would make every ack of a full batch vanish with no distinguishable
@@ -200,8 +235,8 @@ _Static_assert(sizeof(MeshDiscoveredNeighbor_t) == 24,
 _Static_assert(10 + 4 * MESH_MAX_ACK_IDS_PER_PACKET <= MESH_TX_MAX_PACKET_SIZE,
                "A full D-Ack no longer fits a mesh TX queue item.");
 /* u8AckTries is two bits, and it is two bits because that is what was spare in
- * a byte NeighborEntry_t already had - widening it costs 120 bytes of a .bss
- * that has 8 free. */
+ * a byte NeighborEntry_t already had; widening it would grow both the table
+ * and the discovery store record. */
 _Static_assert(MESH_ACK_TRIES_MAX <= 3U,
                "MESH_ACK_TRIES_MAX does not fit NeighborEntry_t.u8AckTries.");
 /* The whole point of folding ids to 16 bits was to double the slot count
@@ -321,6 +356,13 @@ static uint8_t  u8PrimaryDreqWaveCnt = 0;
 #define BEST_DREQ_RSSI_NONE   (-256)
 static volatile uint32_t u32BestDreqPacked =
     ((uint32_t)0U << 16) | (uint32_t)(uint16_t)(int16_t)BEST_DREQ_RSSI_NONE;
+/* The src id's high half. The id outgrew the packed word when it became the
+ * full 32-bit device id, so the pair is no longer one single-copy-atomic
+ * access: BEST_* now take a critical section around the two words instead.
+ * Both sides are a handful of instructions, so this costs nothing measurable
+ * on the DReq hot path, and the tear the packing was there to prevent stays
+ * impossible. */
+static volatile uint16_t u16BestDreqSrcHi = 0U;
 
 /* True once u32BestDreqPacked holds this episode's triggering reception.
  * BEST_vSet() is the trigger call — it always latches, unconditionally, so
@@ -336,32 +378,41 @@ static volatile bool bBestDreqLatched = false;
 
 /* Both halves from ONE read — the whole reason the pair is packed. Never fetch
  * the RSSI and the id in two separate accesses. */
-static void BEST_vGet(int16_t *pi16Rssi, uint16_t *pu16SrcId)
+static void BEST_vGet(int16_t *pi16Rssi, uint32_t *pu32SrcId)
 {
-    uint32_t u32P = u32BestDreqPacked;
+    taskENTER_CRITICAL();
+    uint32_t u32P  = u32BestDreqPacked;
+    uint16_t u16Hi = u16BestDreqSrcHi;
+    taskEXIT_CRITICAL();
     *pi16Rssi  = (int16_t)(uint16_t)(u32P & 0xFFFFU);
-    *pu16SrcId = (uint16_t)(u32P >> 16);
+    *pu32SrcId = ((uint32_t)u16Hi << 16) | (u32P >> 16);
 }
 /* The authoritative "this is the trigger" call. Always overwrites and always
  * latches - see the comment on bBestDreqLatched above for why that is safe
  * even across a re-arm/re-anchor that skips an explicit unlatch. */
-static void BEST_vSet(int16_t i16Rssi, uint16_t u16SrcId)
+static void BEST_vSet(int16_t i16Rssi, uint32_t u32SrcId)
 {
-    u32BestDreqPacked = ((uint32_t)u16SrcId << 16) |
+    taskENTER_CRITICAL();
+    u32BestDreqPacked = ((u32SrcId & 0xFFFFU) << 16) |
                         (uint32_t)(uint16_t)i16Rssi;
+    u16BestDreqSrcHi  = (uint16_t)(u32SrcId >> 16);
+    taskEXIT_CRITICAL();
     bBestDreqLatched  = true;
 }
 /* For the two non-trigger sites: record ONLY if nothing has latched yet this
  * episode, so the first reception standing wins and nothing after it can move
  * the value. */
-static void BEST_vTryLatchFirst(int16_t i16Rssi, uint16_t u16SrcId)
+static void BEST_vTryLatchFirst(int16_t i16Rssi, uint32_t u32SrcId)
 {
-    if (!bBestDreqLatched) BEST_vSet(i16Rssi, u16SrcId);
+    if (!bBestDreqLatched) BEST_vSet(i16Rssi, u32SrcId);
 }
 static void BEST_vReset(void)
 {
+    taskENTER_CRITICAL();
     u32BestDreqPacked = ((uint32_t)0U << 16) |
                         (uint32_t)(uint16_t)(int16_t)BEST_DREQ_RSSI_NONE;
+    u16BestDreqSrcHi  = 0U;
+    taskEXIT_CRITICAL();
     bBestDreqLatched  = false;
 }
 
@@ -643,101 +694,223 @@ static bool DREQ_bClaimForward(uint32_t u32DreqId, uint8_t *pu8Ordinal)
 /* --------------------------------------------------------------------------
  * Neighbor table
  * -------------------------------------------------------------------------- */
-/* Takes the decoded beacon rather than a field-per-parameter list: at eleven
+/* What a beacon says about a tag it already has an entry for. Same-tag
+ * matching is the caller's job (LORARADIO_bSameDevice).
+ *
+ * Takes the decoded beacon rather than a field-per-parameter list: at eleven
  * scalars the old signature was one positional mistake away from silently
  * swapping two same-typed fields. */
+static void NEIGHBOR_vApplyBeacon(NeighborEntry_t *ptE, const MeshPktDBeacon_t *ptBeacon)
+{
+    /* Learn the high half the first time the full id is heard. */
+    if ((ptE->u32DeviceId >> 16) == 0U)
+        ptE->u32DeviceId = ptBeacon->u32DeviceId;
+    ptE->u8HopCount       = ptBeacon->u8HopCount;
+    ptE->u16BatMv         = ptBeacon->u16BatMv;
+    ptE->i16Rssi          = ptBeacon->i16Rssi;
+    /* Src id moves with i16Rssi and only with it: the two are one reading
+     * ("this much signal, from that node"), so keeping a previous beacon's id
+     * beside a new RSSI would credit the wrong neighbour. A beacon that reports
+     * no id clears it rather than leaving a stale one attached to the fresh
+     * RSSI. */
+    ptE->u32BestRssiSrcId = ptBeacon->u32BestRssiSrcId;
+    /* R7: keep the FIRST wave that discovered this node — it marks the
+     * earliest (typically closest) contact; do not overwrite with later waves.
+     * (dreqWaveDisc unused in the update path.) */
+    ptE->u8MoveState      = ptBeacon->u8MoveState;
+    ptE->u8FwPatch        = ptBeacon->u8FwPatch;
+    /* Keep the last reported count if this copy arrived through an older
+     * forwarder that dropped the field. */
+    if (ptBeacon->bMoveCntValid)
+        ptE->u16MoveCnt   = ptBeacon->u16MoveCnt;
+    /* Keep the last known fix if this beacon carries none. */
+    if (ptBeacon->bGpsValid)
+    {
+        ptE->bGpsValid  = true;
+        ptE->i32LatUDeg = ptBeacon->i32LatUDeg;
+        ptE->i32LonUDeg = ptBeacon->i32LonUDeg;
+    }
+    /* Beaconing again means it did not hear its ack: list it again. */
+    ptE->bAcked = false;
+}
+
+static void NEIGHBOR_vInitFromBeacon(NeighborEntry_t *ptE, const MeshPktDBeacon_t *ptBeacon)
+{
+    memset(ptE, 0, sizeof(*ptE));
+    ptE->u32DeviceId          = ptBeacon->u32DeviceId;
+    ptE->u8HopCount           = ptBeacon->u8HopCount;
+    ptE->u16BatMv             = ptBeacon->u16BatMv;
+    ptE->i16Rssi              = ptBeacon->i16Rssi;
+    ptE->u32BestRssiSrcId     = ptBeacon->u32BestRssiSrcId;
+    ptE->u8DreqWaveDiscovered = ptBeacon->dreqWaveDisc;
+    ptE->u8MoveState          = ptBeacon->u8MoveState;
+    ptE->u8FwPatch            = ptBeacon->u8FwPatch;
+    ptE->u16MoveCnt           = ptBeacon->bMoveCntValid ? ptBeacon->u16MoveCnt : 0U;
+    ptE->bGpsValid            = ptBeacon->bGpsValid;
+    ptE->i32LatUDeg           = ptBeacon->i32LatUDeg;
+    ptE->i32LonUDeg           = ptBeacon->i32LonUDeg;
+    ptE->bAcked               = false;
+    ptE->u8AckTries           = 0U;
+}
+
+/* Move entries from the RAM table to the discovery store: every acked one,
+ * or with bAll every one. Caller holds xNeighborSpillMutex.
+ *
+ * "Acked" is bAcked: listed in a D-Ack that was queued since the tag's last
+ * beacon. That is all the table is for once it is true - the ack builder only
+ * lists un-acked rows - so the slot is better spent on a tag still waiting
+ * for its ack. An un-acked row never leaves mid-campaign: the ack builder
+ * lists only what is in RAM, so moving it out would stop it ever being acked.
+ * A tag that did not hear its ack beacons again and is taken back
+ * (NEIGHBOR_vAddOrUpdate), un-acked, and listed in the next D-Ack. Each such
+ * round trip spends one store record (the old one leaves the live set but
+ * its slot is not reused), which is what DISCSTORE_CAPACITY is sized for.
+ *
+ * One entry at a time, with the table lock held only to copy it out and,
+ * once the flash holds it, to drop it - never across the flash I/O, which
+ * would hold up the MeshTx task's ack builder for the length of an erase and
+ * a page program per entry. Nothing else can move the entry in between:
+ * entries only enter or leave the table under the spill mutex, which the
+ * caller holds, and the ack builder only flips flags. If the store refuses an
+ * entry it stays in RAM and the pass stops - a tag is never dropped by a
+ * failed spill, the table just stops shrinking. */
+static void NEIGHBOR_vSpill(bool bAll)
+{
+    for (;;)
+    {
+        NeighborEntry_t tCopy;
+        int32_t i32Idx = -1;
+
+        if (osMutexAcquire(xNeighborTableMutex, 100) != osOK) return;
+        for (uint16_t i = 0; i < u16NeighborCount; i++)
+        {
+            if (bAll || tNeighborTable[i].bAcked)
+            {
+                tCopy  = tNeighborTable[i];
+                i32Idx = (int32_t)i;
+                break;
+            }
+        }
+        osMutexRelease(xNeighborTableMutex);
+
+        if (i32Idx < 0) return;
+        if (!DISCSTORE_bAppend(&tCopy)) return;
+
+        /* Wait as long as it takes: the record is in the store now, and giving
+         * up here would leave the tag in the union twice. Every other holder
+         * of the table lock keeps it for a few instructions. */
+        (void)osMutexAcquire(xNeighborTableMutex, osWaitForever);
+        if (((uint16_t)i32Idx < u16NeighborCount) &&
+            (tNeighborTable[i32Idx].u32DeviceId == tCopy.u32DeviceId))
+        {
+            /* Order carries no meaning: the ack builder takes the first
+             * un-acked ids it finds, the upload reads the store. */
+            u16NeighborCount--;
+            tNeighborTable[i32Idx] = tNeighborTable[u16NeighborCount];
+            memset(&tNeighborTable[u16NeighborCount], 0, sizeof(NeighborEntry_t));
+        }
+        osMutexRelease(xNeighborTableMutex);
+    }
+}
+
+/* Record a beacon in the union.
+ *
+ * The RAM table holds MESH_MAX_NEIGHBORS tags; the union lives in RAM plus
+ * the discovery store (DiscoveryStore.h). A tag already in RAM is updated in
+ * place, exactly as before. Acked rows normally leave the table within one
+ * AppTask poll of their D-Ack (MESHNETWORK_vSpillAckedNeighbors). A tag that
+ * is not in RAM:
+ *   1. If the table is full, any acked rows the poll has not moved yet go to
+ *      the store first, which frees their slots.
+ *   2. If the store holds the tag (it was acked, moved, and has now beaconed
+ *      again because it never heard the ack), its record is taken back -
+ *      first wave, last fix and full id included - and updated from this
+ *      beacon, so the union never counts it twice.
+ *   3. Otherwise it is a new tag.
+ * Only a table full of tags that are all still waiting for their ack drops
+ * the beacon, and then only for now: the tag beacons until it is acked, so it
+ * gets in as soon as the next D-Ack frees a slot.
+ *
+ * Primary only, parser task only. */
 static void NEIGHBOR_vAddOrUpdate(const MeshPktDBeacon_t *ptBeacon)
 {
     bool bTableFullDrop = false;
 
-    if (osMutexAcquire(xNeighborTableMutex, 100) == osOK)
+    /* Once the union is written out for the upload, late beacons leave it
+     * alone - in RAM as much as in the store. */
+    if (bUnionFrozen) return;
+
+    /* 1. In RAM: update, no flash. */
+    if (osMutexAcquire(xNeighborTableMutex, 100) != osOK) return;
+    for (uint16_t i = 0; i < u16NeighborCount; i++)
     {
-        for (uint16_t i = 0; i < u16NeighborCount; i++)
+        /* Same-tag test, not equality: a tag heard directly arrives with its
+         * full 32-bit id, the same tag relayed by an older forwarder arrives
+         * with only the low 16 bits (high half 0). Equality would give it
+         * two rows and two places in the upload. The price is the old one:
+         * two tags sharing the low 16 bits, both relayed by older
+         * forwarders, still look like one tag. */
+        if (LORARADIO_bSameDevice(tNeighborTable[i].u32DeviceId, ptBeacon->u32DeviceId))
         {
-            /* Same-tag test, not equality: a tag heard directly arrives with its
-             * full 32-bit id, the same tag relayed by an older forwarder arrives
-             * with only the low 16 bits (high half 0). Equality would give it
-             * two rows and two places in the upload. The price is the old one:
-             * two tags sharing the low 16 bits, both relayed by older
-             * forwarders, still look like one tag. */
-            if (LORARADIO_bSameDevice(tNeighborTable[i].u32DeviceId, ptBeacon->u32DeviceId))
-            {
-                /* Learn the high half the first time the full id is heard. */
-                if ((tNeighborTable[i].u32DeviceId >> 16) == 0U)
-                    tNeighborTable[i].u32DeviceId = ptBeacon->u32DeviceId;
-                tNeighborTable[i].u8HopCount           = ptBeacon->u8HopCount;
-                tNeighborTable[i].u16BatMv             = ptBeacon->u16BatMv;
-                tNeighborTable[i].i16Rssi              = ptBeacon->i16Rssi;
-                /* Src id moves with i16Rssi and only with it: the two are one
-                 * reading ("this much signal, from that node"), so keeping a
-                 * previous beacon's id beside a new RSSI would credit the wrong
-                 * neighbour. A beacon that reports no id clears it rather than
-                 * leaving a stale one attached to the fresh RSSI. */
-                tNeighborTable[i].u16BestRssiSrcId     = ptBeacon->u16BestRssiSrcId;
-                /* R7: keep the FIRST wave that discovered this node — it marks
-                 * the earliest (typically closest) contact; do not overwrite
-                 * with later waves. (dreqWaveDisc unused in the update path.) */
-                tNeighborTable[i].u8MoveState          = ptBeacon->u8MoveState;
-                tNeighborTable[i].u8FwPatch            = ptBeacon->u8FwPatch;
-                /* Keep the last reported count if this copy arrived through an
-                 * older forwarder that dropped the field. */
-                if (ptBeacon->bMoveCntValid)
-                    tNeighborTable[i].u16MoveCnt       = ptBeacon->u16MoveCnt;
-                /* Keep the last known fix if this beacon carries none. */
-                if (ptBeacon->bGpsValid)
-                {
-                    tNeighborTable[i].bGpsValid  = true;
-                    tNeighborTable[i].i32LatUDeg = ptBeacon->i32LatUDeg;
-                    tNeighborTable[i].i32LonUDeg = ptBeacon->i32LonUDeg;
-                }
-                if (tNeighborTable[i].bAcked) tNeighborTable[i].bAcked = false;
-                osMutexRelease(xNeighborTableMutex);
-                tLastBeaconHeardTick = osKernelGetTickCount();
-                return;
-            }
-        }
-        if (u16NeighborCount < MESH_MAX_NEIGHBORS)
-        {
-            NeighborEntry_t *ptNew = &tNeighborTable[u16NeighborCount];
-            ptNew->u32DeviceId          = ptBeacon->u32DeviceId;
-            ptNew->u8HopCount           = ptBeacon->u8HopCount;
-            ptNew->u16BatMv             = ptBeacon->u16BatMv;
-            ptNew->i16Rssi              = ptBeacon->i16Rssi;
-            ptNew->u16BestRssiSrcId     = ptBeacon->u16BestRssiSrcId;
-            ptNew->u8DreqWaveDiscovered = ptBeacon->dreqWaveDisc;
-            ptNew->u8MoveState          = ptBeacon->u8MoveState;
-            ptNew->u8FwPatch            = ptBeacon->u8FwPatch;
-            ptNew->u16MoveCnt           = ptBeacon->bMoveCntValid ? ptBeacon->u16MoveCnt : 0U;
-            ptNew->bGpsValid            = ptBeacon->bGpsValid;
-            ptNew->i32LatUDeg           = ptBeacon->i32LatUDeg;
-            ptNew->i32LonUDeg           = ptBeacon->i32LonUDeg;
-            ptNew->bAcked               = false;
-            ptNew->u8AckTries           = 0U;
-            u16NeighborCount++;
+            NEIGHBOR_vApplyBeacon(&tNeighborTable[i], ptBeacon);
+            osMutexRelease(xNeighborTableMutex);
             tLastBeaconHeardTick = osKernelGetTickCount();
+            return;
+        }
+    }
+    osMutexRelease(xNeighborTableMutex);
+
+    /* 2. Not in RAM. Everything from here may touch the flash, and moves
+     * entries in or out of the table, so it runs under the spill mutex. */
+    if (osMutexAcquire(xNeighborSpillMutex, 500) != osOK) return;
+    if (bUnionFrozen)
+    {
+        /* The campaign's union has been written out for the upload; a late
+         * beacon must not start a new RAM entry nobody will read. */
+        osMutexRelease(xNeighborSpillMutex);
+        return;
+    }
+
+    if (u16NeighborCount >= MESH_MAX_NEIGHBORS)
+        NEIGHBOR_vSpill(false);
+
+    if (u16NeighborCount >= MESH_MAX_NEIGHBORS)
+    {
+        bTableFullDrop = true;
+    }
+    else
+    {
+        NeighborEntry_t tNew;
+        if (DISCSTORE_bTakeBack(ptBeacon->u32DeviceId, &tNew))
+        {
+            NEIGHBOR_vApplyBeacon(&tNew, ptBeacon);
+            u16StatTakenBack++;
         }
         else
         {
-            /* Table full: this beacon is dropped and the node is left out of
-             * the union with no other trace. The MESH_MAX_NEIGHBORS comment
-             * says a herd larger than the table "has to be rethought rather
-             * than quietly truncating the union" — without this flag the
-             * truncation was exactly as quiet as a node that never answered,
-             * which is the one reading that would send us hunting the radio
-             * instead of the table size. Matters most on a ENABLE_MESH_DIAG_COUNTERS
-             * build, where the table is 64 rather than 120. */
-            bTableFullDrop = true;
+            NEIGHBOR_vInitFromBeacon(&tNew, ptBeacon);
         }
-        osMutexRelease(xNeighborTableMutex);
 
-        /* Logged outside the mutex on purpose: DBG_LOG can block on the UART
-         * or the flash log, and the neighbour mutex is taken on the receive
-         * path for every beacon the campaign hears. */
-        if (bTableFullDrop)
-            DBG_LOG("MeshNetwork: neighbour table FULL (%u) - node %08lX dropped from union\r\n",
-                    (unsigned)MESH_MAX_NEIGHBORS,
-                    (unsigned long)ptBeacon->u32DeviceId);
+        /* Same reasoning as the spill: a taken-back record is no longer in
+         * the store, so this insert must not be skipped. */
+        (void)osMutexAcquire(xNeighborTableMutex, osWaitForever);
+        tNeighborTable[u16NeighborCount++] = tNew;
+        if (tNew.u8DreqWaveDiscovered > u8MaxWaveDiscovered)
+            u8MaxWaveDiscovered = tNew.u8DreqWaveDiscovered;
+        osMutexRelease(xNeighborTableMutex);
     }
+    osMutexRelease(xNeighborSpillMutex);
+    tLastBeaconHeardTick = osKernelGetTickCount();
+
+    /* Logged outside the mutexes on purpose: DBG_LOG can block on the UART or
+     * the flash log, and the neighbour mutex is taken on the receive path for
+     * every beacon the campaign hears. A full table used to mean a tag left
+     * out of the union for good; now it means every slot holds a tag that is
+     * still being acked, and this one is only turned away until one frees. */
+    if (bTableFullDrop)
+        DBG_LOG("MeshNetwork: neighbour table FULL (%u un-acked) - node %08lX waits for a slot\r\n",
+                (unsigned)MESH_MAX_NEIGHBORS,
+                (unsigned long)ptBeacon->u32DeviceId);
 }
 
 static void NEIGHBOR_vClearAll(void)
@@ -753,23 +926,24 @@ static void NEIGHBOR_vClearAll(void)
 /* --------------------------------------------------------------------------
  * Packet encoders
  * -------------------------------------------------------------------------- */
-/* u16SenderId is THIS hop's own device id, not the campaign originator's —
- * every caller passes LORARADIO_u16GetShortId(). See MESH_DREQ_LEN_SRC. */
+/* u32SenderId is THIS hop's own device id, not the campaign originator's —
+ * every caller passes LORARADIO_u32GetDeviceId(). See MESH_DREQ_LEN_SRC_HI. */
 static bool MESHNETWORK_bEncodeDReq(uint32_t u32DreqId,
                                      uint8_t u8SenderHopCount,
                                      uint8_t u8WaveCnt,
-                                     uint16_t u16SenderId,
+                                     uint32_t u32SenderId,
                                      uint8_t *pBuf,
                                      size_t u32BufLen,
                                      size_t *pu32Written)
 {
-    if (u32BufLen < MESH_DREQ_LEN_SRC) return false;
+    if (u32BufLen < MESH_DREQ_LEN_SRC_HI) return false;
     pBuf[0] = (uint8_t)MeshPktType_DReq;
     write_u32_be(&pBuf[1], u32DreqId);
     pBuf[5] = u8SenderHopCount;
     pBuf[6] = u8WaveCnt;
-    write_u16_be(&pBuf[7], u16SenderId);
-    *pu32Written = MESH_DREQ_LEN_SRC;
+    write_u16_be(&pBuf[7], (uint16_t)u32SenderId);
+    write_u16_be(&pBuf[9], (uint16_t)(u32SenderId >> 16));
+    *pu32Written = MESH_DREQ_LEN_SRC_HI;
     return true;
 }
 
@@ -788,6 +962,12 @@ static bool MESHNETWORK_bEncodeDBeacon(const MeshPktDBeacon_t *ptBeacon,
     /* Move count after the id high half, by the same append-only rule. */
     const size_t   u32MoveCntOff = u32Needed;
     if (ptBeacon->bMoveCntValid) u32Needed += 2U;
+    /* Src id high half last of all. Only with the src itself, and left out
+     * when 0 (a src known only as 16 bits), like the device id's. */
+    const size_t   u32SrcHiOff = u32Needed;
+    const uint16_t u16SrcHi    = ptBeacon->bBestRssiSrcValid
+                                 ? (uint16_t)(ptBeacon->u32BestRssiSrcId >> 16) : 0U;
+    if (u16SrcHi != 0U) u32Needed += 2U;
     if (u32BufLen < u32Needed) return false;
 
     pBuf[0] = (uint8_t)MeshPktType_DBeacon;
@@ -805,6 +985,7 @@ static bool MESHNETWORK_bEncodeDBeacon(const MeshPktDBeacon_t *ptBeacon,
     if (ptBeacon->bBestRssiSrcValid)  u8Flags |= MESH_BEACON_FLAG_RSSI_SRC;
     if (u16IdHi != 0U)                u8Flags |= MESH_BEACON_FLAG_ID_HI;
     if (ptBeacon->bMoveCntValid)      u8Flags |= MESH_BEACON_FLAG_MOVE_CNT;
+    if (u16SrcHi != 0U)               u8Flags |= MESH_BEACON_FLAG_RSSI_SRC_HI;
     pBuf[15] = u8Flags;
     pBuf[16] = ptBeacon->u8FwPatch;
 
@@ -813,7 +994,7 @@ static bool MESHNETWORK_bEncodeDBeacon(const MeshPktDBeacon_t *ptBeacon,
      * reads better here; the two never overlap. */
     if (ptBeacon->bBestRssiSrcValid)
         write_u16_be(&pBuf[ptBeacon->bGpsValid ? 25U : 17U],
-                     ptBeacon->u16BestRssiSrcId);
+                     (uint16_t)ptBeacon->u32BestRssiSrcId);
 
     if (ptBeacon->bGpsValid)
     {
@@ -829,6 +1010,9 @@ static bool MESHNETWORK_bEncodeDBeacon(const MeshPktDBeacon_t *ptBeacon,
 
     if (ptBeacon->bMoveCntValid)
         write_u16_be(&pBuf[u32MoveCntOff], ptBeacon->u16MoveCnt);
+
+    if (u16SrcHi != 0U)
+        write_u16_be(&pBuf[u32SrcHiOff], u16SrcHi);
 
     *pu32Written = u32Needed;
     return true;
@@ -1027,7 +1211,7 @@ static void MESHNETWORK_vBuildAndQueueBeacon(void)
     tBeacon.u32DreqId      = u32NodeBeaconDreqId;
     /* Low half goes out inside BeaconMsgId as always; the encoder appends the
      * high half under MESH_BEACON_FLAG_ID_HI. */
-    tBeacon.u32DeviceId    = LORARADIO_u32GetUniqueId();
+    tBeacon.u32DeviceId    = LORARADIO_u32GetDeviceId();
     tBeacon.u16BatMv       = BAT_u16GetVoltage();
     tBeacon.u8HopCount     = u8NodeHopCount;
     tBeacon.u32BeaconMsgId = MESHNETWORK_u32GenerateGlobalMsgID();
@@ -1039,8 +1223,8 @@ static void MESHNETWORK_vBuildAndQueueBeacon(void)
      * this beacon is being built. A src id of 0 means the DReq that set this
      * reading came from a peer too old to stamp its id, so send the RSSI alone
      * rather than crediting device 0x0000. */
-    BEST_vGet(&tBeacon.i16Rssi, &tBeacon.u16BestRssiSrcId);
-    tBeacon.bBestRssiSrcValid = (tBeacon.u16BestRssiSrcId != 0U);
+    BEST_vGet(&tBeacon.i16Rssi, &tBeacon.u32BestRssiSrcId);
+    tBeacon.bBestRssiSrcValid = (tBeacon.u32BestRssiSrcId != 0U);
 
     /* Stamp this node's own movement state and last-known GPS fix. */
     tBeacon.u8MoveState = 0U;     /* default: moving */
@@ -1139,7 +1323,7 @@ static void MESHNETWORK_vQueueKeepAlive(void)
      * log; no receiver reads it on a zero-id ack (2.1.3 dedups out before the
      * ack list is consulted, and an empty list has nothing to consult). */
     tAck.u32DreqId   = u32NodeBeaconDreqId;
-    tAck.u32SenderId = LORARADIO_u32GetUniqueId();
+    tAck.u32SenderId = LORARADIO_u32GetDeviceId();
     tAck.u8AckCount  = 0U;      /* the load-bearing field: no ids, no effect */
 
     uint8_t u8Buf[MESH_TX_MAX_PACKET_SIZE];
@@ -1176,7 +1360,7 @@ static void MESHNETWORK_vBuildAndQueueAck(void)
     memset(&tAck, 0, sizeof(tAck));
     tAck.u32AckMsgId = MESHNETWORK_u32GenerateGlobalMsgID();
     tAck.u32DreqId   = u32NodeBeaconDreqId;
-    tAck.u32SenderId = LORARADIO_u32GetUniqueId();
+    tAck.u32SenderId = LORARADIO_u32GetDeviceId();
 
     if (osMutexAcquire(xNeighborTableMutex, 100) == osOK)
     {
@@ -1380,11 +1564,15 @@ static void MESHNETWORK_vHandleDReq(const uint8_t *pBuf,
     /* Who actually transmitted the frame we just heard — a peer's relay as
      * often as the primary itself. 0 when an older peer sent it without the
      * field, which is reported as "unknown" rather than guessed at. */
-    uint16_t u16ImmSenderId   = (u32Len >= MESH_DREQ_LEN_SRC)
+    uint32_t u32ImmSenderId   = (u32Len >= MESH_DREQ_LEN_SRC)
                                     ? read_u16_be(&pBuf[7]) : 0U;
+    /* High half only from a sender that sends it; otherwise 0, "16 bits
+     * known", the same convention as a beacon's device id. */
+    if (u32Len >= MESH_DREQ_LEN_SRC_HI)
+        u32ImmSenderId |= (uint32_t)read_u16_be(&pBuf[9]) << 16;
 
-    DBG("MeshNetwork: DReq: dreq=%08X origin=%04X hop=%u from=%04X rssi=%d\r\n",
-        u32DreqId, u32OriginId, u8SenderHopCount, u16ImmSenderId, s16Rssi);
+    DBG("MeshNetwork: DReq: dreq=%08X origin=%04X hop=%u from=%08lX rssi=%d\r\n",
+        u32DreqId, u32OriginId, u8SenderHopCount, (unsigned long)u32ImmSenderId, s16Rssi);
 
     uint32_t u32LogValue;
     FLASHLOG_vEncodeRXLogValue(&u32LogValue, (uint16_t)u32OriginId, s16Rssi, u8WaveCnt);
@@ -1392,8 +1580,17 @@ static void MESHNETWORK_vHandleDReq(const uint8_t *pBuf,
 
     /* DreqId carries the origin's 16-bit id (see MESH_DREQ_LEN_SRC), so compare
      * against ours at the same width - the 32-bit id would never match and a
-     * primary would treat its own echoed DReqs as foreign. */
-    if (u32OriginId == (uint32_t)LORARADIO_u16GetShortId()) return;
+     * primary would treat its own echoed DReqs as foreign.
+     *
+     * Primaries only: only a primary originates DReqs, so only a primary can
+     * hear its own. Since the device id became the serial number, short ids
+     * are no longer scattered die positions but the low half of a sequential
+     * unit number, and tag N and primary N share one by construction
+     * (31000001 and 31F00001 are both 0001) - usually the first units of each,
+     * on the same farm. Without the role test that tag would drop every DReq
+     * of that primary as its own echo and never be discovered by it. */
+    if ((DEVICE_DISCOVERY_eGetDeviceRole() == DEVICE_ROLE_PRIMARY) &&
+        (u32OriginId == (uint32_t)LORARADIO_u16GetShortId())) return;
 
     /* Density signal for MESHNETWORK_u32GetTxJitterCeilingMs(): must count only
      * foreign traffic. Counting above the self-origin guard let a primary
@@ -1482,7 +1679,7 @@ static void MESHNETWORK_vHandleDReq(const uint8_t *pBuf,
                 if (MESHNETWORK_bEncodeDReq(u32DreqId,
                                             (uint8_t)(u8SenderHopCount + 1),
                                             u8WaveCnt,
-                                            LORARADIO_u16GetShortId(),
+                                            LORARADIO_u32GetDeviceId(),
                                             u8Out, sizeof(u8Out), &u32OutLen))
                 {
                     MESHNETWORK_bSendPacketDelayed(u8Out, u32OutLen,
@@ -1505,7 +1702,7 @@ static void MESHNETWORK_vHandleDReq(const uint8_t *pBuf,
             if (u8SenderHopCount != 0U)
             {
                 if (u8PrimaryDreqWaveCnt == u8WaveCnt)
-                    BEST_vTryLatchFirst(s16Rssi, u16ImmSenderId);
+                    BEST_vTryLatchFirst(s16Rssi, u32ImmSenderId);
                 return;
             }
             /* hop == 0: heard the primary directly — fall through and beacon. */
@@ -1534,7 +1731,7 @@ static void MESHNETWORK_vHandleDReq(const uint8_t *pBuf,
             DBG_LOG("MeshNetwork: New wave %u while unacked - re-arming beacon\r\n",
                     (unsigned)u8WaveCnt);
             u8PrimaryDreqWaveCnt = u8WaveCnt;
-            BEST_vSet(s16Rssi, u16ImmSenderId);
+            BEST_vSet(s16Rssi, u32ImmSenderId);
             MESHNETWORK_vStartBeaconing(u32DreqId, (uint8_t)(u8SenderHopCount + 1));
         }
         else if (eRole == NODE_ROLE_FORWARDER)
@@ -1548,7 +1745,7 @@ static void MESHNETWORK_vHandleDReq(const uint8_t *pBuf,
                 if (MESHNETWORK_bEncodeDReq(u32DreqId,
                                             (uint8_t)(u8SenderHopCount + 1),
                                             u8WaveCnt,
-                                            LORARADIO_u16GetShortId(),
+                                            LORARADIO_u32GetDeviceId(),
                                             u8Out, sizeof(u8Out), &u32OutLen))
                 {
                     MESHNETWORK_bSendPacketDelayed(u8Out, u32OutLen,
@@ -1590,7 +1787,7 @@ static void MESHNETWORK_vHandleDReq(const uint8_t *pBuf,
                  * and that first beacon could carry the -256 reset value -
                  * exactly the -256 RSSI seen at the primary. */
                 u8PrimaryDreqWaveCnt = u8WaveCnt;
-                BEST_vSet(s16Rssi, u16ImmSenderId);
+                BEST_vSet(s16Rssi, u32ImmSenderId);
                 MESHNETWORK_vStartBeaconing(u32DreqId, (uint8_t)(u8SenderHopCount + 1));
             }
         }
@@ -1602,7 +1799,7 @@ static void MESHNETWORK_vHandleDReq(const uint8_t *pBuf,
      * trigger - latch-if-first, so the value stays pinned to whichever
      * reception actually started this episode. */
     if (u8PrimaryDreqWaveCnt == u8WaveCnt)
-        BEST_vTryLatchFirst(s16Rssi, u16ImmSenderId);
+        BEST_vTryLatchFirst(s16Rssi, u32ImmSenderId);
 }
 
 static void MESHNETWORK_vHandleDBeacon(const uint8_t *pBuf,
@@ -1637,7 +1834,7 @@ static void MESHNETWORK_vHandleDBeacon(const uint8_t *pBuf,
     tBeacon.i32LatUDeg  = 0;
     tBeacon.i32LonUDeg  = 0;
     tBeacon.bBestRssiSrcValid = false;
-    tBeacon.u16BestRssiSrcId  = 0U;
+    tBeacon.u32BestRssiSrcId  = 0U;
     tBeacon.bMoveCntValid     = false;
     tBeacon.u16MoveCnt        = 0U;
     if (u32Len >= 16U)
@@ -1663,7 +1860,7 @@ static void MESHNETWORK_vHandleDBeacon(const uint8_t *pBuf,
         if ((u8Flags & MESH_BEACON_FLAG_RSSI_SRC) &&
             (u32Len >= u32SrcOff + 2U))
         {
-            tBeacon.u16BestRssiSrcId  = read_u16_be(&pBuf[u32SrcOff]);
+            tBeacon.u32BestRssiSrcId  = read_u16_be(&pBuf[u32SrcOff]);
             tBeacon.bBestRssiSrcValid = true;
         }
 
@@ -1690,12 +1887,23 @@ static void MESHNETWORK_vHandleDBeacon(const uint8_t *pBuf,
             tBeacon.u16MoveCnt    = read_u16_be(&pBuf[u32MoveCntOff]);
             tBeacon.bMoveCntValid = true;
         }
+
+        /* Src id high half, last. Only meaningful beside a src low half that
+         * was actually read; same length gate as every field above. */
+        size_t u32SrcHiOff = u32MoveCntOff +
+                             ((u8Flags & MESH_BEACON_FLAG_MOVE_CNT) ? 2U : 0U);
+        if ((u8Flags & MESH_BEACON_FLAG_RSSI_SRC_HI) &&
+            tBeacon.bBestRssiSrcValid &&
+            (u32Len >= u32SrcHiOff + 2U))
+        {
+            tBeacon.u32BestRssiSrcId |= (uint32_t)read_u16_be(&pBuf[u32SrcHiOff]) << 16;
+        }
     }
 
-    DBG("MeshNetwork: Beacon: dev=%08X dreq=%08X hop=%u wave=%X bat=%u rssi=%d rsrc=%04X move=%u mc=%u gps=%u fwp=%u\r\n",
+    DBG("MeshNetwork: Beacon: dev=%08X dreq=%08X hop=%u wave=%X bat=%u rssi=%d rsrc=%08lX move=%u mc=%u gps=%u fwp=%u\r\n",
         tBeacon.u32DeviceId, tBeacon.u32DreqId, tBeacon.u8HopCount,
         tBeacon.dreqWaveDisc, tBeacon.u16BatMv, tBeacon.i16Rssi,
-        tBeacon.u16BestRssiSrcId,
+        (unsigned long)tBeacon.u32BestRssiSrcId,
         tBeacon.u8MoveState, (unsigned)tBeacon.u16MoveCnt,
         tBeacon.bGpsValid, tBeacon.u8FwPatch);
     u16StatBeaconsHeard++;
@@ -2205,6 +2413,7 @@ void MESHNETWORK_vInit(void)
 {
     xForwardRingMutex   = osMutexNew(NULL);  configASSERT(xForwardRingMutex   != NULL);
     xNeighborTableMutex = osMutexNew(NULL);  configASSERT(xNeighborTableMutex != NULL);
+    xNeighborSpillMutex = osMutexNew(NULL);  configASSERT(xNeighborSpillMutex != NULL);
     xRoleMutex          = osMutexNew(NULL);  configASSERT(xRoleMutex          != NULL);
 
     /* E11: seed the per-message counter from the RNG instead of 0, so a node
@@ -2214,10 +2423,11 @@ void MESHNETWORK_vInit(void)
 
     /* Seed the TX-jitter PRNG per node (see MESHNETWORK_u32JitterRand). */
     MESHNETWORK_vSeedJitterRng(LORARADIO_u32GetRandomNumber(0xFFFFFFFEU) ^
-                               (LORARADIO_u32GetUniqueId() * 2654435761U));
+                               (LORARADIO_u32GetRadioId() * 2654435761U));
 
     memset(&tForwardRing,   0, sizeof(tForwardRing));
     memset(tNeighborTable,  0, sizeof(tNeighborTable));
+    DISCSTORE_vReset();
 
     u16NeighborCount     = 0;
     tLastBeaconHeardTick = 0;
@@ -2233,6 +2443,13 @@ void MESHNETWORK_vInit(void)
     configASSERT(xBeaconTimer     != NULL);
     configASSERT(xPrimaryAckTimer != NULL);
 
+    /* Parser: on a primary it also does the discovery store's flash work on a
+     * miss - a take-back scan with a 128 B read buffer, or a spill when the
+     * table is full. Deepest static path (objdump call graph + .su frames) is
+     * ~1.5 KB, through a take-back whose flash timeout DBG_LOGs; newlib's
+     * tzset -> sscanf branch under strftime would add ~1 KB but only runs with
+     * a TZ environment variable, which nothing sets. The campaign-end
+     * "union finalised" line reports the measured low-water mark. */
     static const osThreadAttr_t parser_attr = {
         .name       = "MeshParser",
         .stack_size = configMINIMAL_STACK_SIZE * 5 * sizeof(StackType_t),
@@ -2271,9 +2488,10 @@ bool MESHNETWORK_bStartDiscoveryRound(uint32_t u32DreqId)
     uint8_t u8Out[32];
     size_t  u32Len = 0;
     /* hop 0 and our own id: for a DReq straight off the primary the immediate
-     * sender IS the origin, so the two agree by construction. */
+     * sender IS the origin, so the two agree by construction (the DreqId's top
+     * half is the low half of this full id). */
     if (!MESHNETWORK_bEncodeDReq(u32DreqId, 0, u8PrimaryDreqWaveCnt,
-                                  LORARADIO_u16GetShortId(),
+                                  LORARADIO_u32GetDeviceId(),
                                   u8Out, sizeof(u8Out), &u32Len))
         return false;
 
@@ -2425,7 +2643,7 @@ static bool MESHNETWORK_bStopBeaconingLocked(uint32_t u32DreqId)
  * from the same primary replaced the episode mid-flight). */
 static void MESHNETWORK_vLogBeaconEpisodeEnd(const char *pcReason, uint16_t u16By,
                                              uint32_t u32Dreq, uint8_t u8Beacons,
-                                             int16_t i16TrigRssi, uint16_t u16TrigSrc)
+                                             int16_t i16TrigRssi, uint32_t u32TrigSrc)
 {
     /* interval(n-1) is the gap this episode had reached; interval(0) if it only
      * ever sent the immediate first beacon. */
@@ -2433,13 +2651,13 @@ static void MESHNETWORK_vLogBeaconEpisodeEnd(const char *pcReason, uint16_t u16B
                              (u8Beacons > 0U) ? (uint8_t)(u8Beacons - 1U) : 0U);
 
     if (u16By != 0U)
-        DBG_LOG("MeshNetwork: beacon episode end dreq=%08X reason=%s-%04X beacons=%u lastInterval=%lu trigRssi=%d trigSrc=%04X\r\n",
+        DBG_LOG("MeshNetwork: beacon episode end dreq=%08X reason=%s-%04X beacons=%u lastInterval=%lu trigRssi=%d trigSrc=%08lX\r\n",
                 (unsigned)u32Dreq, pcReason, (unsigned)u16By, (unsigned)u8Beacons,
-                (unsigned long)u32LastIv, (int)i16TrigRssi, (unsigned)u16TrigSrc);
+                (unsigned long)u32LastIv, (int)i16TrigRssi, (unsigned long)u32TrigSrc);
     else
-        DBG_LOG("MeshNetwork: beacon episode end dreq=%08X reason=%s beacons=%u lastInterval=%lu trigRssi=%d trigSrc=%04X\r\n",
+        DBG_LOG("MeshNetwork: beacon episode end dreq=%08X reason=%s beacons=%u lastInterval=%lu trigRssi=%d trigSrc=%08lX\r\n",
                 (unsigned)u32Dreq, pcReason, (unsigned)u8Beacons,
-                (unsigned long)u32LastIv, (int)i16TrigRssi, (unsigned)u16TrigSrc);
+                (unsigned long)u32LastIv, (int)i16TrigRssi, (unsigned long)u32TrigSrc);
 }
 
 /* I1: stop on a D-Ack that lists this node, whichever primary sent it and
@@ -2476,7 +2694,7 @@ static void MESHNETWORK_vStopBeaconingByOrigin(uint32_t u32DreqId)
     uint32_t u32Dreq  = 0U;
     uint8_t  u8Beacons = 0U;
     int16_t  i16Rssi  = 0;
-    uint16_t u16Src   = 0U;
+    uint32_t u32Src   = 0U;
     if (osMutexAcquire(xRoleMutex, 100) == osOK)
     {
         if (bNodeBeaconing)
@@ -2484,7 +2702,7 @@ static void MESHNETWORK_vStopBeaconingByOrigin(uint32_t u32DreqId)
             /* Snapshot for the log line before the stop wipes them. */
             u32Dreq   = u32NodeBeaconDreqId;
             u8Beacons = u8NodeBeaconSeq;
-            BEST_vGet(&i16Rssi, &u16Src);
+            BEST_vGet(&i16Rssi, &u32Src);
             bNodeAckedThisCampaign = true;
             bDoStop = MESHNETWORK_bStopBeaconingLocked(u32NodeBeaconDreqId);
         }
@@ -2511,7 +2729,7 @@ static void MESHNETWORK_vStopBeaconingByOrigin(uint32_t u32DreqId)
          * cross-primary ack above: on a two-primary herd this shows whether a
          * node was stopped by the one it answered or by the other one. */
         MESHNETWORK_vLogBeaconEpisodeEnd("ACKED-BY", (uint16_t)(u32DreqId >> 16),
-                                         u32Dreq, u8Beacons, i16Rssi, u16Src);
+                                         u32Dreq, u8Beacons, i16Rssi, u32Src);
     }
     else if (bLateAck)
     {
@@ -2528,14 +2746,14 @@ void MESHNETWORK_vStopBeaconingSelf(void)
     uint32_t u32Dreq   = 0U;
     uint8_t  u8Beacons = 0U;
     int16_t  i16Rssi   = 0;
-    uint16_t u16Src    = 0U;
+    uint32_t u32Src    = 0U;
     if (osMutexAcquire(xRoleMutex, 100) == osOK)
     {
         /* Snapshot before the stop clears them - see
          * MESHNETWORK_vLogBeaconEpisodeEnd. */
         u32Dreq   = u32NodeBeaconDreqId;
         u8Beacons = u8NodeBeaconSeq;
-        BEST_vGet(&i16Rssi, &u16Src);
+        BEST_vGet(&i16Rssi, &u32Src);
         bDoStop = MESHNETWORK_bStopBeaconingLocked(u32NodeBeaconDreqId);
         osMutexRelease(xRoleMutex);
     }
@@ -2546,7 +2764,7 @@ void MESHNETWORK_vStopBeaconingSelf(void)
          * silenced us. beacons= is then the whole airtime this node spent
          * unheard, which is the number worth watching at herd scale. */
         MESHNETWORK_vLogBeaconEpisodeEnd("CAMPAIGN-END", 0U,
-                                         u32Dreq, u8Beacons, i16Rssi, u16Src);
+                                         u32Dreq, u8Beacons, i16Rssi, u32Src);
     }
 }
 
@@ -2557,7 +2775,7 @@ static void MESHNETWORK_vStartBeaconing(uint32_t u32DreqId, uint8_t u8HopCount)
     uint32_t u32PrevDreq   = 0U;
     uint8_t  u8PrevBeacons = 0U;
     int16_t  i16PrevRssi   = 0;
-    uint16_t u16PrevSrc    = 0U;
+    uint32_t u32PrevSrc    = 0U;
     if (osMutexAcquire(xRoleMutex, 100) == osOK)
     {
         if (!(bNodeBeaconing && u32NodeBeaconDreqId == u32DreqId))
@@ -2572,7 +2790,7 @@ static void MESHNETWORK_vStartBeaconing(uint32_t u32DreqId, uint8_t u8HopCount)
                 bReanchored     = true;
                 u32PrevDreq     = u32NodeBeaconDreqId;
                 u8PrevBeacons   = u8NodeBeaconSeq;
-                BEST_vGet(&i16PrevRssi, &u16PrevSrc);
+                BEST_vGet(&i16PrevRssi, &u32PrevSrc);
             }
             bNodeBeaconing         = true;
             u32NodeBeaconDreqId    = u32DreqId;
@@ -2592,7 +2810,7 @@ static void MESHNETWORK_vStartBeaconing(uint32_t u32DreqId, uint8_t u8HopCount)
     }
     if (bReanchored)
         MESHNETWORK_vLogBeaconEpisodeEnd("REANCHOR", 0U, u32PrevDreq,
-                                         u8PrevBeacons, i16PrevRssi, u16PrevSrc);
+                                         u8PrevBeacons, i16PrevRssi, u32PrevSrc);
 
     if (bDoStart)
     {
@@ -2614,38 +2832,110 @@ static void MESHNETWORK_vStartBeaconing(uint32_t u32DreqId, uint8_t u8HopCount)
     }
 }
 
-bool MESHNETWORK_bGetDiscoveredNeighbors(MeshDiscoveredNeighbor_t *pBuffer,
-                                          uint16_t u16MaxEntries,
-                                          uint16_t *pu16ActualEntries)
+static void NEIGHBOR_vToDiscovered(const NeighborEntry_t *ptE, MeshDiscoveredNeighbor_t *ptOut)
 {
-    if (osMutexAcquire(xNeighborTableMutex, 200) != osOK)
-    {
-        *pu16ActualEntries = 0;
-        return false;
-    }
-    uint16_t u16Count = (u16NeighborCount < u16MaxEntries)
-                        ? u16NeighborCount : u16MaxEntries;
-    for (uint16_t i = 0; i < u16Count; i++)
-    {
-        pBuffer[i].u32DeviceId = tNeighborTable[i].u32DeviceId;
-        pBuffer[i].u8HopCount  = tNeighborTable[i].u8HopCount;
-        pBuffer[i].i16Rssi     = tNeighborTable[i].i16Rssi;
-        pBuffer[i].u16BatMv    = tNeighborTable[i].u16BatMv;
-        pBuffer[i].u8Wave      = tNeighborTable[i].u8DreqWaveDiscovered;
-        pBuffer[i].u8MoveState = tNeighborTable[i].u8MoveState;
-        pBuffer[i].u8FwPatch   = tNeighborTable[i].u8FwPatch;
-        pBuffer[i].bGpsValid   = tNeighborTable[i].bGpsValid;
-        pBuffer[i].i32LatUDeg  = tNeighborTable[i].i32LatUDeg;
-        pBuffer[i].i32LonUDeg  = tNeighborTable[i].i32LonUDeg;
-        pBuffer[i].u16BestRssiSrcId = tNeighborTable[i].u16BestRssiSrcId;
-        pBuffer[i].u16MoveCnt  = tNeighborTable[i].u16MoveCnt;
-    }
-    *pu16ActualEntries = u16Count;
-    osMutexRelease(xNeighborTableMutex);
-    return true;
+    memset(ptOut, 0, sizeof(*ptOut));
+    ptOut->u32DeviceId      = ptE->u32DeviceId;
+    ptOut->u8HopCount       = ptE->u8HopCount;
+    ptOut->i16Rssi          = ptE->i16Rssi;
+    ptOut->u16BatMv         = ptE->u16BatMv;
+    ptOut->u8Wave           = ptE->u8DreqWaveDiscovered;
+    ptOut->u8MoveState      = ptE->u8MoveState;
+    ptOut->u8FwPatch        = ptE->u8FwPatch;
+    ptOut->bGpsValid        = ptE->bGpsValid;
+    ptOut->i32LatUDeg       = ptE->i32LatUDeg;
+    ptOut->i32LonUDeg       = ptE->i32LonUDeg;
+    ptOut->u32BestRssiSrcId = ptE->u32BestRssiSrcId;
+    ptOut->u16MoveCnt       = ptE->u16MoveCnt;
 }
 
-void MESHNETWORK_vClearDiscoveredNeighbors(void) { NEIGHBOR_vClearAll(); }
+void MESHNETWORK_vSpillAckedNeighbors(void)
+{
+    if (DEVICE_DISCOVERY_eGetDeviceRole() != DEVICE_ROLE_PRIMARY) return;
+
+    /* Cheap no-op check first, so the 500 ms poll costs nothing on a tick
+     * with no fresh ack: no spill mutex, no flash. */
+    bool bAny = false;
+    if (osMutexAcquire(xNeighborTableMutex, 100) != osOK) return;
+    for (uint16_t i = 0; (i < u16NeighborCount) && !bAny; i++)
+        bAny = tNeighborTable[i].bAcked;
+    osMutexRelease(xNeighborTableMutex);
+    if (!bAny) return;
+
+    if (osMutexAcquire(xNeighborSpillMutex, 500) != osOK) return;
+    if (!bUnionFrozen)
+        NEIGHBOR_vSpill(false);
+    osMutexRelease(xNeighborSpillMutex);
+}
+
+void MESHNETWORK_vFinalizeDiscovered(void)
+{
+    if (osMutexAcquire(xNeighborSpillMutex, osWaitForever) != osOK) return;
+    bUnionFrozen = true;
+    NEIGHBOR_vSpill(true);
+
+    /* No tag may reach the fr9 twice (it and the server key on the id).
+     * First, anything the spill could not move (store full or failing) is
+     * uploaded from RAM, so any older store record of it goes. The table is
+     * stable here: frozen, and only the parser inserts, which the freeze
+     * stops. Then the store keeps only the newest record of each tag - which
+     * only finds anything if a flash read failed during a take-back. */
+    uint16_t u16Dropped = 0U;
+    for (uint16_t i = 0; i < u16NeighborCount; i++)
+        u16Dropped = (uint16_t)(u16Dropped + DISCSTORE_u16Exclude(tNeighborTable[i].u32DeviceId));
+    u16Dropped = (uint16_t)(u16Dropped + DISCSTORE_u16Dedupe());
+
+    const uint16_t u16Left   = u16NeighborCount;
+    const uint16_t u16Stored = DISCSTORE_u16GetCount();
+    osMutexRelease(xNeighborSpillMutex);
+
+    /* The parser's stack low-water mark rides along: it is the task that
+     * does the take-back scans, and this line is once per campaign. */
+    DBG_LOG("MeshNetwork: union finalised: %u in store, %u left in RAM, %u taken back, %u duplicate(s) dropped%s, parser stack free %lu B\r\n",
+            (unsigned)u16Stored, (unsigned)u16Left, (unsigned)u16StatTakenBack,
+            (unsigned)u16Dropped,
+            DISCSTORE_bWasFull() ? ", store FULL" : "",
+            (unsigned long)osThreadGetStackSpace(xParserTaskHandle));
+}
+
+bool MESHNETWORK_bGetDiscoveredNeighbor(uint16_t u16Index, MeshDiscoveredNeighbor_t *ptOut)
+{
+    bool bOk = false;
+    if (osMutexAcquire(xNeighborSpillMutex, 1000) != osOK) return false;
+
+    const uint16_t u16Stored = DISCSTORE_u16GetCount();
+    if (u16Index < u16Stored)
+    {
+        NeighborEntry_t tE;
+        bOk = DISCSTORE_bGet(u16Index, &tE);
+        if (bOk) NEIGHBOR_vToDiscovered(&tE, ptOut);
+    }
+    else if (osMutexAcquire(xNeighborTableMutex, 100) == osOK)
+    {
+        /* Whatever the final spill could not move (store full or failing). */
+        const uint16_t u16Ram = (uint16_t)(u16Index - u16Stored);
+        if (u16Ram < u16NeighborCount)
+        {
+            NEIGHBOR_vToDiscovered(&tNeighborTable[u16Ram], ptOut);
+            bOk = true;
+        }
+        osMutexRelease(xNeighborTableMutex);
+    }
+
+    osMutexRelease(xNeighborSpillMutex);
+    return bOk;
+}
+
+void MESHNETWORK_vClearDiscoveredNeighbors(void)
+{
+    if (osMutexAcquire(xNeighborSpillMutex, osWaitForever) != osOK) return;
+    DISCSTORE_vReset();
+    NEIGHBOR_vClearAll();
+    u8MaxWaveDiscovered = 0U;
+    u16StatTakenBack    = 0U;
+    bUnionFrozen        = false;
+    osMutexRelease(xNeighborSpillMutex);
+}
 
 bool MESHNETWORK_bHasUnackedNeighbors(void)
 {
@@ -2714,35 +3004,32 @@ void MESHNETWORK_vLogUnackedNeighbors(void)
         return;
     }
     acLine[uLen] = '\0';
-    DBG_LOG("MeshNetwork: unacked at end: %u of %u: %s%s\r\n",
+    DBG_LOG("MeshNetwork: unacked at end: %u of %u in RAM: %s%s\r\n",
             (unsigned)u16N, (unsigned)u16NeighborCount, acLine,
             bTrunc ? "..." : "");
 }
 
 uint16_t MESHNETWORK_u16GetNeighborCount(void)
 {
+    /* RAM plus store, read under the spill mutex so a tag halfway through a
+     * spill (already in the store, not yet out of RAM) is not counted twice. */
     uint16_t u16Count = 0U;
-    if (osMutexAcquire(xNeighborTableMutex, 100) == osOK)
+    if (osMutexAcquire(xNeighborSpillMutex, 500) == osOK)
     {
-        u16Count = u16NeighborCount;
-        osMutexRelease(xNeighborTableMutex);
+        if (osMutexAcquire(xNeighborTableMutex, 100) == osOK)
+        {
+            u16Count = u16NeighborCount;
+            osMutexRelease(xNeighborTableMutex);
+        }
+        u16Count = (uint16_t)(u16Count + DISCSTORE_u16GetCount());
+        osMutexRelease(xNeighborSpillMutex);
     }
     return u16Count;
 }
 
 uint8_t MESHNETWORK_u8GetMaxDiscoveredWave(void)
 {
-    uint8_t u8Max = 0U;
-    if (osMutexAcquire(xNeighborTableMutex, 100) == osOK)
-    {
-        for (uint16_t i = 0; i < u16NeighborCount; i++)
-        {
-            if (tNeighborTable[i].u8DreqWaveDiscovered > u8Max)
-                u8Max = tNeighborTable[i].u8DreqWaveDiscovered;
-        }
-        osMutexRelease(xNeighborTableMutex);
-    }
-    return u8Max;
+    return u8MaxWaveDiscovered;
 }
 
 /* Only the five real intervals are accepted (review F26, 2026-11-13). The old

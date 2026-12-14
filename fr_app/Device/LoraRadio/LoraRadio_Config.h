@@ -51,7 +51,7 @@
  * ~60 ms end to end; this is only reached if something went wrong. */
 #define LORA_BEACON_WAIT_MAX_MS         300U
 
-/* ---- Radio device id (see LORARADIO_u32GetUniqueId) ----
+/* ---- Radio device id (see LORARADIO_u32GetRadioId) ----
  *
  * The id's high half is [15:8] wafer number, [7:0] a CRC-8 over the 7 lot
  * number bytes. The CRC is CRC-8/SMBUS: poly 0x07, init 0x00, no reflection,

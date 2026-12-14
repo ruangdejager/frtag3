@@ -145,6 +145,20 @@ static void IDENTITY_vSetStatus(Identity_Source_e eSrc, const Identity_Record_t 
     s_tStatus.bMirrorOk     = bMirrorOk;
     s_tStatus.bRadioIdMatch = (eSrc != IDENTITY_SRC_NONE) &&
                               (ptRec->u32RadioId == IDENTITY_DRIVER_u32GetRadioId());
+
+    /* The serial is the unit's device id - the id on the beacon, in the fr9
+     * upload and on the server - from the moment it is known: at boot, and
+     * straight after a kernel 'N' writes or corrects it. Every status change
+     * comes through here, so the radio keeps the current serial with no
+     * second place to forget.
+     *
+     * Only a serial of this code base's form is used. Reading is lenient (any
+     * CRC-valid record, see Identity_Config.h), but the air protocol is not: a
+     * high half of 0 means "16-bit legacy id" to LORARADIO_bSameDevice, and the
+     * radio-id and serial number spaces only stay apart while the top byte is
+     * 0x3R. Anything else keeps the radio id. */
+    IDENTITY_DRIVER_vSetDeviceId(IDENTITY_bSerialFormatOk(s_tStatus.u32Serial)
+                                 ? s_tStatus.u32Serial : 0U);
 }
 
 /* -------------------------------------------------------------------------- */

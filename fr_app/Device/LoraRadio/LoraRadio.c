@@ -207,7 +207,10 @@ void LORARADIO_vInit(void)
     LORARADIO_DRIVER_vInit();
     LORARADIO_vEnterDeepSleep();
 
-    DBG("\r\nLoraradio: Device ID %08lX\r\n", (unsigned long)LORARADIO_u32GetUniqueId());
+    /* After IDENTITY_vInit (init.c), so the device id already reflects the
+     * serial number when the unit has one. */
+    DBG("\r\nLoraradio: Device ID %08lX (radio id %08lX)\r\n",
+        (unsigned long)LORARADIO_u32GetDeviceId(), (unsigned long)LORARADIO_u32GetRadioId());
 
     static const osThreadAttr_t radioTask_attr = {
         .name       = "LoRaRadioTask",
@@ -592,7 +595,7 @@ static uint8_t LORARADIO_u8IdCrc8(const uint8_t *pu8, uint8_t u8Len)
     return u8Crc;
 }
 
-uint32_t LORARADIO_u32GetUniqueId(void)
+uint32_t LORARADIO_u32GetRadioId(void)
 {
     if (s_u32UniqueId != 0U)
         return s_u32UniqueId;
@@ -618,9 +621,49 @@ uint32_t LORARADIO_u32GetUniqueId(void)
     return s_u32UniqueId;
 }
 
+/* --------------------------------------------------------------------------
+ * Device id: the id this unit goes by on the air and on the server
+ *
+ * The radio id above is what a unit is called until production gives it a
+ * serial number. From then on the serial is its name everywhere a customer or
+ * the backend sees one - the beacon, the D-Ack, FOTA addressing, the AT+BLOG
+ * upload, the LoRaWAN report, the FrKernel presence and frames - so that the
+ * number on the label is the number on the dashboard. Identity
+ * (fr_app/settings/Identity.c) owns the serial and hands it in here through
+ * LORARADIO_vSetDeviceId at boot and whenever the kernel 'N' command writes
+ * one; this module only remembers it, so the Device layer still never reaches
+ * up into settings.
+ *
+ * Both are 32 bits, and the two number spaces cannot overlap: a radio id's top
+ * byte is a wafer number (1..25, or 0xFF for LORA_ID_HI_ZERO_SUBST), while a
+ * serial's is 0x3R (hardware version 3, revision 1..F). A unit that changes
+ * from one to the other therefore never takes over another unit's id.
+ *
+ * Everything that is 16 bits on the air (LORARADIO_u16GetShortId) follows the
+ * device id, not the radio id: a beacon's receiver reads the sender's low half
+ * from the top of BeaconMsgId and only appends the high half from the ID_HI
+ * field (MeshNetwork.c), so the two must be halves of the same number.
+ *
+ * 0 means "no serial": the radio id is used. Written by one task at a time,
+ * read by any; an aligned 32-bit store is atomic on the Cortex-M4, so a reader
+ * sees either the old id or the new one.
+ * -------------------------------------------------------------------------- */
+static volatile uint32_t s_u32SerialId = 0U;
+
+void LORARADIO_vSetDeviceId(uint32_t u32Serial)
+{
+    s_u32SerialId = u32Serial;
+}
+
+uint32_t LORARADIO_u32GetDeviceId(void)
+{
+    const uint32_t u32Serial = s_u32SerialId;
+    return (u32Serial != 0U) ? u32Serial : LORARADIO_u32GetRadioId();
+}
+
 uint16_t LORARADIO_u16GetShortId(void)
 {
-    return (uint16_t)LORARADIO_u32GetUniqueId();
+    return (uint16_t)LORARADIO_u32GetDeviceId();
 }
 
 bool LORARADIO_bSameDevice(uint32_t u32A, uint32_t u32B)
@@ -636,7 +679,7 @@ bool LORARADIO_bSameDevice(uint32_t u32A, uint32_t u32B)
 
 bool LORARADIO_bIsOwnId(uint32_t u32Id)
 {
-    return LORARADIO_bSameDevice(u32Id, LORARADIO_u32GetUniqueId());
+    return LORARADIO_bSameDevice(u32Id, LORARADIO_u32GetDeviceId());
 }
 
 void LORARADIO_vEventRxDone(void)      { LORARADIO_vNotifyFromISR(RADIO_EVT_RX_DONE);      }

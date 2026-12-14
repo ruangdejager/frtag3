@@ -206,10 +206,11 @@
  * -------------------------------------------------------------------------- */
 /*
  * Extra per-campaign diagnostic counters for a field-test build. These are not
- * verbose (one aggregate line per campaign, nothing per-packet); they cost RAM,
- * and .bss is byte-exact full — so enabling them halves MESH_MAX_NEIGHBORS from
- * 120 to 64 to pay for the ~8 B. That is a capacity change, not just a logging
- * one: a test herd above 64 nodes needs this off.
+ * verbose (one aggregate line per campaign, nothing per-packet); they cost
+ * ~8 B of RAM. They used to be paid for by halving MESH_MAX_NEIGHBORS, which
+ * capped a diag build's herd at 64; since the union moved to the discovery
+ * store (Worker/MeshNetwork/DiscoveryStore.c) the table is 24 either way and
+ * this is a logging option only.
  *
  * What they exist to answer, none of which the production stats line can:
  *   - fwdBeacon vs fwdDreq/fwdAck/fwdTs: "forwarded=" is one lumped number, so

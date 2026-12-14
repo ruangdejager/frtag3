@@ -258,7 +258,7 @@ static void FRKERNEL_vBuildFrame(LoraRadio_Packet_t *pPkt, FrkKind_e eKind,
     uint8_t *pF = &pPkt->buffer[1];
     pF[FRK_OFS_VERSION] = FRK_PROTO_VERSION;
     pF[FRK_OFS_KIND]    = (uint8_t)eKind;
-    FRK_vPutU32(&pF[FRK_OFS_ID], LORARADIO_u32GetUniqueId());
+    FRK_vPutU32(&pF[FRK_OFS_ID], LORARADIO_u32GetDeviceId());
     pF[FRK_OFS_SEQ]     = u8Seq;
     if (u16Len > FRK_MAX_PAYLOAD)
         u16Len = FRK_MAX_PAYLOAD;
@@ -667,7 +667,7 @@ static const char *FRKERNEL_pcProdState(void)
 /* One line that answers most first questions about a tag. Also the reply to a
  * single CONNECT, so the operator learns what they connected to without
  * spending a command on it. The 96-bit UID is included so that what the radio
- * id was derived from (see LORARADIO_u32GetUniqueId) is on record, and so two
+ * id was derived from (see LORARADIO_u32GetRadioId) is on record, and so two
  * tags answering one 16-bit id show up as two UIDs.
  *
  * bat/sol read "na" on a primary, as in the production-test PT line
@@ -708,7 +708,7 @@ static void FRKERNEL_vFormatStatus(char *resp, size_t szResp)
     (void)snprintf(resp, szResp,
                    "%08" PRIX32 " sn=%08lX %s fw=v%u.%u.%u bl=v%lu bat=%s sol=%s "
                    "state=%s int=%umin log=%u%% uid=%08lX%08lX%08lX\r\n",
-                   LORARADIO_u32GetUniqueId(),
+                   LORARADIO_u32GetRadioId(),
                    (unsigned long)IDENTITY_u32GetSerial(),
                    bPrimary ? "PRIMARY" : "secondary",
                    (unsigned)VERSION_SW_MAJOR, (unsigned)VERSION_SW_MINOR,
@@ -804,12 +804,12 @@ static void FRKERNEL_vDispatch(const FrkCtx_t *pCtx, char cLetter, const char *p
         IDENTITY_vGetStatus(&tId);
         if (tId.eSource == IDENTITY_SRC_NONE)
             (void)snprintf(resp, sizeof(resp), "serial: none  id=%08lX  otp free=%u\r\n",
-                           (unsigned long)LORARADIO_u32GetUniqueId(), (unsigned)tId.u8OtpFree);
+                           (unsigned long)LORARADIO_u32GetRadioId(), (unsigned)tId.u8OtpFree);
         else
             (void)snprintf(resp, sizeof(resp),
                            "serial: %08lX  id=%08lX  src=%s  otp slot=%u free=%u  mirror=%s%s\r\n",
                            (unsigned long)tId.u32Serial,
-                           (unsigned long)LORARADIO_u32GetUniqueId(),
+                           (unsigned long)LORARADIO_u32GetRadioId(),
                            IDENTITY_pcSourceText(tId.eSource),
                            (unsigned)tId.u8OtpSlot, (unsigned)tId.u8OtpFree,
                            tId.bMirrorOk ? "ok" : "BAD",
@@ -1686,7 +1686,7 @@ static void FRKERNEL_vServicePresence(void)
 
     uint8_t au8Frame[FRK_PRESENCE_LEN];
     au8Frame[0] = (uint8_t)MeshPktType_Presence;
-    FRK_vPutU32(&au8Frame[FRK_PRESENCE_OFS_ID], LORARADIO_u32GetUniqueId());
+    FRK_vPutU32(&au8Frame[FRK_PRESENCE_OFS_ID], LORARADIO_u32GetDeviceId());
     au8Frame[FRK_PRESENCE_OFS_FLAGS] = (uint8_t)(
         ((DEVICE_DISCOVERY_eGetDeviceRole() == DEVICE_ROLE_PRIMARY) ? FRK_PRESENCE_F_PRIMARY : 0U) |
         ((MESHNETWORK_eGetDiscoveryMode() == DISCOVERY_MODE_LORAWAN) ? FRK_PRESENCE_F_LORAWAN : 0U));

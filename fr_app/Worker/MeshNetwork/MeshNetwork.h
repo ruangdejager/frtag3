@@ -15,11 +15,10 @@
 #include <stdbool.h>
 
 /* ENABLE_MESH_DIAG_COUNTERS and ENABLE_MESH_VERBOSE_LOG live in build_config.h.
- * This include MUST come before anything that tests them: the diag flag selects
- * MESH_MAX_NEIGHBORS below, and a test that runs before the flag is visible
- * silently takes the production branch — a diag build that linked on the last
- * 8 bytes of RAM and still carried the 120-entry table it was supposed to have
- * traded away. */
+ * This include MUST come before anything that tests them: a test that runs
+ * before the flag is visible silently takes the production branch. (The diag
+ * flag used to select a smaller MESH_MAX_NEIGHBORS too, back when the table
+ * held the whole union and a diag build linked on the last 8 bytes of RAM.) */
 #include "build_config.h"
 
 /* ---- Timing constants ---- */
@@ -330,21 +329,27 @@
  * ring that is not at the cap. */
 #define MESH_DREQ_ORIGIN_AIRINGS      2U
 
-/* 120 (was 128): freed 160 B of .bss for the superOptimise fixes on a part
- * whose RAM was byte-exact full. Still far beyond a realistic per-primary
- * fleet — D-Acks carry MESH_MAX_ACK_IDS_PER_PACKET ids per
- * MESH_PRIMARY_ACK_INTERVAL_MS (12 per 4 s), so even 120 nodes need ~40 s of
- * ack airtime per campaign. */
-#ifdef ENABLE_MESH_DIAG_COUNTERS
-/* The diag counters need ~8 B that .bss does not have, so a field-test build
- * buys them by capping the table lower. 64 still clears a 30-50 node herd with
- * headroom, and each entry saved is 24 B of .bss plus 24 B of the stack array
- * DeviceDiscovery allocates. If a test herd ever exceeds 64 this has to be
- * rethought rather than quietly truncating the union. */
-#define MESH_MAX_NEIGHBORS            64
-#else
-#define MESH_MAX_NEIGHBORS            120
-#endif
+/* The primary's RAM neighbour table: the tags it is still hearing and acking,
+ * not the whole union. It used to be the union, so it had to be as large as
+ * the largest herd - 128, then 120, then 100 entries - and it was the single
+ * biggest RAM user on a part with none to spare, while still capping the herd
+ * a campaign could count.
+ *
+ * Now a tag moves to the discovery store on the external NOR as soon as it
+ * has been listed in a D-Ack (MESHNETWORK_vSpillAckedNeighbors, from the
+ * AppTask's 500 ms wave poll), and the rest follow at campaign end; the upload
+ * reads the union back from there (DiscoveryStore.h). The herd a campaign can
+ * count is bounded by that NOR region (DISCSTORE_CAPACITY records, less one
+ * per lost ack) and, long before that, by ack airtime: D-Acks carry
+ * MESH_MAX_ACK_IDS_PER_PACKET ids per MESH_PRIMARY_ACK_INTERVAL_MS (12 per
+ * 4 s), so 120 nodes already need ~40 s of a 205 s window.
+ *
+ * So the table only ever holds tags waiting for their ack, and 24 is two full
+ * D-Acks' worth: a new tag that finds all 24 waiting is turned away only
+ * until the next D-Ack frees a slot - it keeps beaconing until it is acked.
+ * 24 x 28 B = 672 B, where 100 entries took 2800 B of .bss and the same again
+ * of DeviceDiscovery's stack. */
+#define MESH_MAX_NEIGHBORS            24
 
 /* A beaconing node used to stop (become forwarder) after MESH_MAX_BEACONS_PER_
  * CAMPAIGN (6) beacons, on the theory that it bounded airtime when a D-Ack was
@@ -621,15 +626,16 @@ typedef struct {
      * it is now latched at the trigger and frozen — see bBestDreqLatched in
      * MeshNetwork.c) - and the DReq that gave it may have come from the
      * primary directly or from any relaying peer, so the reading alone does
-     * not say where this node's good path actually is. Carried as the 16-bit
-     * device id of the immediate sender of that DReq (see MESH_DREQ_LEN_SRC).
+     * not say where this node's good path actually is. Carried as the 32-bit
+     * device id of the immediate sender of that DReq (see MESH_DREQ_LEN_SRC_HI);
+     * a high half of 0 means only its low 16 bits reached us (an older sender
+     * or forwarder on the way).
      *
-     * bValid is a separate flag rather than "u16 != 0" because 0x0000 is a
-     * reachable device id, and because a beacon relayed by an older forwarder
-     * arrives with the field genuinely absent — which must not be reported as
-     * a real id of zero. */
+     * bValid is a separate flag rather than "id != 0" because a beacon relayed
+     * by an older forwarder arrives with the field genuinely absent — which
+     * must not be reported as a real id of zero. */
     bool     bBestRssiSrcValid;
-    uint16_t u16BestRssiSrcId;
+    uint32_t u32BestRssiSrcId;
     bool     bGpsValid;      /* true if i32Lat/Lon hold a real fix */
     int32_t  i32LatUDeg;     /* latitude  in microdegrees (10^-6 deg) */
     int32_t  i32LonUDeg;     /* longitude in microdegrees (10^-6 deg) */
@@ -697,19 +703,22 @@ typedef struct {
 } ForwardRing_t;
 
 /* ---- Neighbor entry (internal) ----
- * Field order is load-bearing; sizeof is held at 24 by the static assert in
- * MeshNetwork.c (120 entries, so every byte added here costs 120). The table
- * had 3 bytes of tail padding, which u16BestRssiSrcId took. u16MoveCnt was
- * paid for by turning bAcked from a whole bool into a bit of the flags byte
- * the other bitfields already occupy: that moves u16BestRssiSrcId down to
- * offset 20 and leaves 22..23 for the count, sizeof unchanged.
+ * Field order is load-bearing; sizeof is held at 28 by the static assert in
+ * MeshNetwork.c. It is also the discovery store's record body, raw
+ * (DiscoveryStore_Config.h: 4 header bytes + 28 = one 32 B record), so growing
+ * it past 28 halves nothing but does need a bigger record. It was 24 until the
+ * RSSI source id became the full 32-bit device id. The id sits with the other
+ * words so nothing pads; u16MoveCnt has 26..27.
  *
  * The flags byte has 3 bits left. There are no spare bytes left in the
- * struct; the next field costs 4 B x 120. */
+ * struct. */
 typedef struct {
     uint32_t u32DeviceId;
     int32_t  i32LatUDeg;     /* latitude  in microdegrees */
     int32_t  i32LonUDeg;     /* longitude in microdegrees */
+    uint32_t u32BestRssiSrcId; /* node whose DReq gave i16Rssi; 0 = not reported
+                                * (older peer, or relayed via an older node);
+                                * high half 0 = only the low 16 bits known */
     int16_t  i16Rssi;
     uint16_t u16BatMv;
     uint8_t  u8HopCount;
@@ -719,12 +728,9 @@ typedef struct {
     uint8_t  bGpsValid   : 1;  /* 1 = i32Lat/LonUDeg hold a fix */
     /* D-Acks this campaign that have LISTED this node, saturating at 3. Free:
      * it takes two of the six bits left over in the byte the two flags above
-     * already occupy, so sizeof is unchanged and the 24-byte assert still
-     * holds. See MESH_ACK_TRIES_MAX for what it is for. */
+     * already occupy, so it costs no bytes of its own. See MESH_ACK_TRIES_MAX for what it is for. */
     uint8_t  u8AckTries  : 2;
     uint8_t  bAcked      : 1;  /* listed in a D-Ack since its last beacon */
-    uint16_t u16BestRssiSrcId; /* node whose DReq gave i16Rssi; 0 = not reported
-                                * (older peer, or relayed via an older node) */
     uint16_t u16MoveCnt;       /* daily high-activity trigger count; 0 also
                                 * when the beacon did not carry one */
 } NeighborEntry_t;
@@ -744,16 +750,16 @@ typedef enum {
 } DeviceRole_e;
 
 /* ---- Discovered neighbor (application interface) ----
- * Callers stack-allocate MESH_MAX_NEIGHBORS of these (DeviceDiscovery.c), so
- * sizeof is a 120x stack cost, not just a RAM one; the static assert in
- * MeshNetwork.c holds it at 24. Every byte is used: the u16 fields are grouped
- * to need no padding, and u8MoveState / bGpsValid share one byte as bits,
- * which is what made room for u16MoveCnt. */
+ * One node of the campaign's union as the upload sees it, read one at a time
+ * with MESHNETWORK_bGetDiscoveredNeighbor. 28 B (24 before the RSSI source id
+ * went to 32 bits); the u16 fields are grouped to need no padding, and
+ * u8MoveState / bGpsValid share one byte as bits; 2 bytes of tail padding are
+ * left. */
 typedef struct {
     uint32_t u32DeviceId;
+    uint32_t u32BestRssiSrcId; /* node whose DReq gave i16Rssi; 0 = not reported */
     int16_t  i16Rssi;
     uint16_t u16BatMv;
-    uint16_t u16BestRssiSrcId; /* node whose DReq gave i16Rssi; 0 = not reported */
     uint16_t u16MoveCnt;     /* daily high-activity trigger count */
     uint8_t  u8HopCount;
     uint8_t  u8Wave;
@@ -861,15 +867,18 @@ void MESHNETWORK_vFlushTxQueue(bool bKeepTimeSync);
  * land, which at 30-50 nodes is every wave of every campaign.
  *
  * Three tries, then the wave stops waiting for that node. The primary keeps
- * LISTING it in later acks regardless - that costs 4 bytes in a packet that is
- * already going out, and one ack that finally lands still silences 20+ beacons.
- * What the counter bounds is only how long the wave defers to it. */
+ * LISTING it in later acks while it is in RAM - that costs 4 bytes in a packet
+ * that is already going out, and one ack that finally lands still silences 20+
+ * beacons. What the counter bounds is only how long the wave defers to it.
+ * Each listing also moves the node to the discovery store, and each beacon
+ * after that takes it back, so the count survives the round trips (it is
+ * stored with the row). */
 #define MESH_ACK_TRIES_MAX            3U
 
 bool MESHNETWORK_bHasUnackedNeighbors(void);
 
-/* Primary: how many unique nodes are in the neighbour table right now. Cheap
- * enough to poll (no table copy, unlike MESHNETWORK_bGetDiscoveredNeighbors),
+/* Primary: how many unique nodes the campaign's union holds right now - the
+ * RAM table plus the discovery store. Cheap enough to poll (two counters),
  * which is what the wave loop needs to tell "this wave is still discovering
  * nodes" from "this wave is hearing the same nodes re-beacon". */
 uint16_t MESHNETWORK_u16GetNeighborCount(void);
@@ -880,7 +889,8 @@ uint16_t MESHNETWORK_u16GetNeighborCount(void);
  * counting the 500 ms polls that noticed a change and undercounting bursts. */
 uint16_t MESHNETWORK_u16GetBeaconsHeard(void);
 
-/* Primary: how many table rows are still un-acked. The bool sibling above
+/* Primary: how many RAM table rows are still un-acked (a row in the discovery
+ * store is finished by definition). The bool sibling above
  * short-circuits and is what the poll loop uses; this one is for the per-wave
  * log line. */
 uint16_t MESHNETWORK_u16GetUnackedCount(void);
@@ -907,8 +917,9 @@ uint32_t MESHNETWORK_u32Random(void);
  * answers. The wave loop scales its listen floor by this - see
  * MESH_DISCOVERY_WAVE_ALLOWANCE_MS.
  *
- * Reads u8DreqWaveDiscovered, which the table keeps at the FIRST wave that
- * found each node, so this is a true ring count. Deliberately NOT the hop
+ * Tracks u8DreqWaveDiscovered as nodes enter the union (the store is not
+ * scanned for it), which the table keeps at the FIRST wave that found each
+ * node, so this is a true ring count. Deliberately NOT the hop
  * count: a beacon's hop field is the depth of whichever relayed COPY arrived
  * last, which routinely overshoots the ring - a 1-ring node's beacon reaches
  * the primary at hop 2, a 4-ring node's at hop 6-8 - and scaling a timer by an
@@ -923,9 +934,32 @@ uint8_t MESHNETWORK_u8GetMaxDiscoveredWave(void);
  * gates have silenced every other path to it. */
 bool MESHNETWORK_bTxWorkerReady(void);
 void MESHNETWORK_vWakeTxWorker(void);
-bool MESHNETWORK_bGetDiscoveredNeighbors(MeshDiscoveredNeighbor_t *pBuffer,
-                                         uint16_t u16MaxEntries,
-                                         uint16_t *pu16ActualEntries);
+/* Primary, every AppTask poll during a campaign: move every row that has been
+ * listed in a D-Ack to the discovery store, so the RAM table holds only tags
+ * still waiting for their ack. Does nothing (and touches no flash) when no row
+ * is acked. Runs the flash work on the caller's task, which is why the AppTask
+ * calls it rather than the MeshTx task that sets bAcked: an erase plus a dozen
+ * page programs would otherwise land in the middle of the TX schedule. */
+void MESHNETWORK_vSpillAckedNeighbors(void);
+
+/* Primary, campaign end: write every node still in the RAM table to the
+ * discovery store and freeze the union, so late beacons cannot change it while
+ * it is being logged and uploaded. MESHNETWORK_u16GetNeighborCount then gives
+ * the union's size and MESHNETWORK_bGetDiscoveredNeighbor reads it. */
+void MESHNETWORK_vFinalizeDiscovered(void);
+
+/* The u16Index-th node of the union: the discovery store first, in the order
+ * written, then anything the final spill could not move (store full or
+ * failing). Read them in order 0, 1, 2, ... - each is then one flash record
+ * read; any other order rescans the store. Matches the
+ * MeshNeighborGet_t signature (Farmranger.h's AT+BLOG source). */
+bool MESHNETWORK_bGetDiscoveredNeighbor(uint16_t u16Index, MeshDiscoveredNeighbor_t *ptOut);
+
+/* A source of union records by index, so a consumer (Farmranger's AT+BLOG)
+ * can stream the union without a RAM copy of it. */
+typedef bool (*MeshNeighborGet_t)(uint16_t u16Index, MeshDiscoveredNeighbor_t *ptOut);
+
+/* Campaign start: forget the union, RAM table and store alike, and unfreeze. */
 void MESHNETWORK_vClearDiscoveredNeighbors(void);
 
 uint32_t MESHNETWORK_u32GenerateGlobalMsgID(void);

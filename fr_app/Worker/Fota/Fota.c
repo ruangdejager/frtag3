@@ -1437,7 +1437,7 @@ void FOTA_vOnLoraPacket(const uint8_t *pu8Buf, uint16_t u16Len)
             if (u16Len < OTA_PKT_POLL_LEN) return;
             if (!bRxSessionActive) return;
             if (FOTA_u32GetU32(&pu8Buf[1]) != tPrep.u32SessionId) return;
-            if (FOTA_u32GetU32(&pu8Buf[5]) != LORARADIO_u32GetUniqueId()) return;
+            if (FOTA_u32GetU32(&pu8Buf[5]) != LORARADIO_u32GetDeviceId()) return;
 
             uint16_t u16First = FOTA_u16GetU16(&pu8Buf[9]);
             uint8_t  u8Count  = pu8Buf[11];
@@ -1448,7 +1448,7 @@ void FOTA_vOnLoraPacket(const uint8_t *pu8Buf, uint16_t u16Len)
             uint8_t au8Rpt[OTA_PKT_REPORT_LEN];
             au8Rpt[0] = (uint8_t)MeshPktType_OtaReport;
             FOTA_vPutU32(&au8Rpt[1], tPrep.u32SessionId);
-            FOTA_vPutU32(&au8Rpt[5], LORARADIO_u32GetUniqueId());
+            FOTA_vPutU32(&au8Rpt[5], LORARADIO_u32GetDeviceId());
             au8Rpt[9] = OTA_RPT_WINDOW;
             memset(&au8Rpt[10], 0, OTA_WINDOW_BITMAP_LEN);
             uint8_t u8Missing = 0U;
@@ -2153,7 +2153,7 @@ void FOTA_vSecondaryReceive(void)
     uint8_t au8Ack[OTA_PKT_PREPACK_LEN];
     au8Ack[0] = (uint8_t)MeshPktType_OtaPrepAck;
     FOTA_vPutU32(&au8Ack[1], tPrep.u32SessionId);
-    FOTA_vPutU32(&au8Ack[5], LORARADIO_u32GetUniqueId());
+    FOTA_vPutU32(&au8Ack[5], LORARADIO_u32GetDeviceId());
     FOTA_vPutU32(&au8Ack[9], VERSION_u32Get());
     FOTA_vPutU16(&au8Ack[13], 0U);
     (void)MESHNETWORK_bSendOtaResponse(au8Ack, sizeof(au8Ack));
@@ -2309,7 +2309,7 @@ void FOTA_vSecondaryReceive(void)
     uint8_t au8Rpt[OTA_PKT_REPORT_LEN];
     au8Rpt[0] = (uint8_t)MeshPktType_OtaReport;
     FOTA_vPutU32(&au8Rpt[1], tPrep.u32SessionId);
-    FOTA_vPutU32(&au8Rpt[5], LORARADIO_u32GetUniqueId());
+    FOTA_vPutU32(&au8Rpt[5], LORARADIO_u32GetDeviceId());
     au8Rpt[9] = bValid ? OTA_RPT_VALID : OTA_RPT_ERROR;
     memset(&au8Rpt[10], 0, OTA_WINDOW_BITMAP_LEN);
 
