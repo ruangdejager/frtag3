@@ -1051,9 +1051,10 @@ static uint8_t au8CrcVerify[FLASH_READ_CRC_MAX_LEN];
  * computed and reported, because it is what lets a mismatch be described in one
  * 16-bit number in a log line instead of a hex dump.
  *
- * This is the same technique the FOTA chunk path already applies by hand (see
- * the five-consecutive-agreements loop in FOTA_bSendChunk); doing it in the
- * driver puts it under every caller instead of only the one that noticed first.
+ * frtag2's FOTA chunk path applied the same technique by hand (a
+ * five-consecutive-agreements loop in FOTA_bSendChunk); doing it in the driver
+ * put it under every caller. Off by default since V3 RevA was measured free of
+ * the TX-correlated read fault (ENABLE_FLASH_READ_CRC in build_config.h).
  *
  * Reads longer than FLASH_READ_CRC_MAX_LEN are verified over their first
  * FLASH_READ_CRC_MAX_LEN bytes. Partial cover is not ideal, but the

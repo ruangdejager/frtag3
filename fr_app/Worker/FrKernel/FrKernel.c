@@ -93,6 +93,7 @@ void FRKERNEL_vEndSession(const char *pcReason) { (void)pcReason; }
 #include "RadioTestMode.h"     /* RSSI test (kernel B, Q)                    */
 #include "stm32wlxx_hal.h"     /* TAMP->BKP2R, HAL_GetUIDw*                  */
 #include "Fota.h"
+#include "Fota_Config.h"       /* OTA_LORA_CHUNK_LEN, for 'z otx'            */
 #include "Flash.h"             /* flash health query / on-demand recovery   */
 #include "Flash_SelfTest.h"    /* flash self-test + stress harness          */
 #include "Identity.h"          /* serial number: 'n', 'N', status line      */
@@ -584,11 +585,195 @@ static void FRKERNEL_vStressParkCallback(void)
     FLASH_vDeepPowerDown();
 }
 
+/* ---- 'z otx <N>': flash reads during and right after an OTA-sized TX ------
+ *
+ * 'z tx' keys the PA, waits for the TX to finish, and only then reads, so it
+ * measures the read straight after a TX and never a read that overlaps the
+ * burst. Its frame is also tiny (a 1-byte payload), so the PA is on for a few
+ * ms. On a primary distributing firmware neither holds: the radio task fires
+ * the PA whenever carrier sense lets it, decoupled from FOTA_bSendChunk's
+ * reads, and every OtaChunk is OTA_PKT_CHUNK_HDR_LEN + OTA_LORA_CHUNK_LEN
+ * bytes on the air. This mode reproduces that: per cycle it queues one frame
+ * of exactly that length and reads the reference page continuously (one read
+ * per tick) from the enqueue until FRK_OTX_AFTER_MS after the TX is done.
+ *
+ * Every read is sorted by what the radio was doing:
+ *   during  the PA was keyed at the start or the end of the read
+ *           (LORARADIO_bPaActive), i.e. the read overlapped the burst;
+ *   after   the TX of this cycle is done and less than FRK_OTX_AFTER_MS has
+ *           passed - the window in which frtag2 (V2) read wrong bytes, 15 ms
+ *           not being enough and ~65 ms clean (see OTA_LORA_CHUNK_GAP_MS);
+ *   other   queued or in carrier sense, PA not yet on - a control bucket.
+ *
+ * The frame is a v2 REPLY of 'S' bytes, which a console prints as a stray
+ * line and every tag ignores, as for 'z tx'. Built for the V3 RevA
+ * characterisation of the TX-correlated read corruption, the result that
+ * decides whether the frtag2-era read guards in Fota.c and the driver can go.
+ * -------------------------------------------------------------------------- */
+#define FRK_OTX_FRAME_LEN    (8U + OTA_LORA_CHUNK_LEN) /* = an OtaChunk on air */
+#define FRK_OTX_AFTER_MS     100U    /* post-TX window, OTA_LORA_CHUNK_GAP_MS  */
+#define FRK_OTX_CYCLE_MAX_MS 7000U   /* > LORA_TX_CARRIER_WAIT_MS + airtime    */
+#define FRK_OTX_MAX_CYCLES   2000UL  /* ~0.4 s each: ~13 min                   */
+
+static void FRKERNEL_vStressAdd(Flash_StressStats_t *ptDst,
+                                const Flash_StressStats_t *ptOne,
+                                uint32_t u32GlobalRead)
+{
+    ptDst->u32Cycles   += ptOne->u32Cycles;
+    ptDst->u32Mismatch += ptOne->u32Mismatch;
+    ptDst->u32AllFF    += ptOne->u32AllFF;
+    ptDst->u32All00    += ptOne->u32All00;
+    ptDst->u32Shifted  += ptOne->u32Shifted;
+    ptDst->u32Noise    += ptOne->u32Noise;
+    ptDst->u32ReadFail += ptOne->u32ReadFail;
+    if ((ptDst->u32FirstBadCycle == 0UL) &&
+        ((ptOne->u32Mismatch + ptOne->u32ReadFail) != 0UL))
+        ptDst->u32FirstBadCycle = u32GlobalRead;
+    ptDst->u16DriverRetries = (uint16_t)((ptDst->u16DriverRetries + ptOne->u16DriverRetries > UINT16_MAX)
+                            ? UINT16_MAX : (ptDst->u16DriverRetries + ptOne->u16DriverRetries));
+    ptDst->u16DriverFails   = (uint16_t)((ptDst->u16DriverFails + ptOne->u16DriverFails > UINT16_MAX)
+                            ? UINT16_MAX : (ptDst->u16DriverFails + ptOne->u16DriverFails));
+}
+
+static void FRKERNEL_vStressLine(char *resp, size_t szResp, const char *pcName,
+                                 const Flash_StressStats_t *ptS)
+{
+    (void)snprintf(resp, szResp,
+                   "  %-6s reads=%lu bad=%lu (FF=%lu 00=%lu shift=%lu noise=%lu) "
+                   "readFail=%lu first=%lu drvRetry=%u drvFail=%u\r\n",
+                   pcName,
+                   (unsigned long)ptS->u32Cycles,   (unsigned long)ptS->u32Mismatch,
+                   (unsigned long)ptS->u32AllFF,    (unsigned long)ptS->u32All00,
+                   (unsigned long)ptS->u32Shifted,  (unsigned long)ptS->u32Noise,
+                   (unsigned long)ptS->u32ReadFail, (unsigned long)ptS->u32FirstBadCycle,
+                   (unsigned)ptS->u16DriverRetries, (unsigned)ptS->u16DriverFails);
+}
+
+static void FRKERNEL_vRunStressOtx(const FrkCtx_t *pCtx, char *resp, size_t szResp,
+                                   const char *pcArg)
+{
+#ifdef FRKERNEL_INTERFACE_LORA
+    /* Static: three stats blocks, a packet and a payload are ~600 B, which the
+     * kernel task's stack is not sized for. Single-connection command, so
+     * never re-entered. */
+    static Flash_StressStats_t tDuring, tAfter, tOther, tOne;
+    static LoraRadio_Packet_t  tPkt;
+    static uint8_t             au8Payload[FRK_MAX_PAYLOAD];
+
+    uint32_t u32Tx = (uint32_t)strtoul(pcArg, NULL, 10);
+    if (u32Tx == 0UL)                u32Tx = 100UL;
+    if (u32Tx > FRK_OTX_MAX_CYCLES)  u32Tx = FRK_OTX_MAX_CYCLES;
+
+    if (!FLASH_bStressBegin(&tDuring))
+    {
+        FRKERNEL_vReply(pCtx, "flash stress: reference page not programmed - "
+                              "run 'p' in a build with ENABLE_FLASH_SELFTEST_DESTRUCTIVE\r\n");
+        return;
+    }
+    memset(&tAfter, 0, sizeof(tAfter));
+    memset(&tOther, 0, sizeof(tOther));
+
+    const uint16_t u16PayLen = (uint16_t)(FRK_OTX_FRAME_LEN - 1U - FRK_HDR_LEN);
+    memset(au8Payload, 'S', sizeof(au8Payload));
+
+    uint32_t u32Sent = 0UL, u32Lost = 0UL, u32PaMsSum = 0UL, u32PaMsMax = 0UL;
+    uint32_t u32Reads = 0UL;
+
+    for (uint32_t u32c = 0UL; u32c < u32Tx; u32c++)
+    {
+        const uint32_t u32PrevDone = LORARADIO_u32GetLastTxTick();
+        FRKERNEL_vBuildFrame(&tPkt, FRK_KIND_REPLY, 0U, au8Payload, u16PayLen);
+        if (!LORARADIO_bTxPacket(&tPkt))
+        {
+            u32Lost++;
+            osDelay(50);
+            continue;
+        }
+
+        const uint32_t u32Start  = osKernelGetTickCount();
+        uint32_t       u32PaOn   = 0UL, u32PaOff = 0UL;
+        bool           bDone     = false;
+        uint32_t       u32DoneAt = 0UL;
+
+        while ((osKernelGetTickCount() - u32Start) < FRK_OTX_CYCLE_MAX_MS)
+        {
+            const bool bPa0 = LORARADIO_bPaActive();
+            memset(&tOne, 0, sizeof(tOne));
+            (void)FLASH_bStressReadOnce(&tOne);
+            const bool bPa1 = LORARADIO_bPaActive();
+            const uint32_t u32Now = osKernelGetTickCount();
+            u32Reads++;
+
+            if (bPa0 || bPa1)
+            {
+                if (u32PaOn == 0UL) u32PaOn = u32Now;
+                u32PaOff = u32Now;
+            }
+            if (!bDone && (LORARADIO_u32GetLastTxTick() != u32PrevDone))
+            {
+                bDone     = true;
+                u32DoneAt = LORARADIO_u32GetLastTxTick();
+            }
+
+            Flash_StressStats_t *ptBucket = (bPa0 || bPa1) ? &tDuring
+                                          : (bDone ? &tAfter : &tOther);
+            FRKERNEL_vStressAdd(ptBucket, &tOne, u32Reads);
+
+            if (bDone && !bPa1 && ((u32Now - u32DoneAt) >= FRK_OTX_AFTER_MS))
+                break;
+            /* Carrier sense gave up: the radio task drops the packet without
+             * a TX, so the done tick never moves. */
+            if (!bDone && ((u32Now - u32Start) > 200U) &&
+                !LORARADIO_bTxInProgress() && (LORARADIO_u16GetTxQueueDepth() == 0U))
+                break;
+
+            osDelay(1);   /* lets the radio task run; ~1 read per tick */
+        }
+
+        if (bDone)
+        {
+            u32Sent++;
+            const uint32_t u32PaMs = (u32PaOn != 0UL) ? (u32PaOff - u32PaOn) : 0UL;
+            u32PaMsSum += u32PaMs;
+            if (u32PaMs > u32PaMsMax) u32PaMsMax = u32PaMs;
+        }
+        else
+        {
+            u32Lost++;
+        }
+    }
+
+    (void)snprintf(resp, szResp,
+                   "flash stress otx: %lu/%lu tx sent (%u B frames), lost=%lu, "
+                   "PA seen avg %lu ms max %lu ms\r\n",
+                   (unsigned long)u32Sent, (unsigned long)u32Tx,
+                   (unsigned)FRK_OTX_FRAME_LEN, (unsigned long)u32Lost,
+                   (unsigned long)((u32Sent != 0UL) ? (u32PaMsSum / u32Sent) : 0UL),
+                   (unsigned long)u32PaMsMax);
+    FRKERNEL_vReply(pCtx, resp);
+    FRKERNEL_vStressLine(resp, szResp, "during", &tDuring);
+    FRKERNEL_vReply(pCtx, resp);
+    FRKERNEL_vStressLine(resp, szResp, "after", &tAfter);
+    FRKERNEL_vReply(pCtx, resp);
+    FRKERNEL_vStressLine(resp, szResp, "other", &tOther);
+    FRKERNEL_vReply(pCtx, resp);
+#else
+    (void)resp; (void)szResp; (void)pcArg;
+    FRKERNEL_vReply(pCtx, "flash stress otx: needs FRKERNEL_INTERFACE_LORA\r\n");
+#endif
+}
+
 static void FRKERNEL_vRunStress(const FrkCtx_t *pCtx, char *resp, size_t szResp,
                                 const char *pcArg)
 {
     void      (*pfnCb)(void) = NULL;
     const char *pcLabel      = "quiet";
+
+    if (strncmp(pcArg, "otx", 3) == 0)
+    {
+        FRKERNEL_vRunStressOtx(pCtx, resp, szResp, pcArg + 3);
+        return;
+    }
 
     if (strncmp(pcArg, "tx", 2) == 0)
     {

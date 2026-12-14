@@ -481,64 +481,25 @@ static void FOTA_vProbeImage(uint32_t u32Len, uint8_t u8ExpectedXor)
                 (unsigned long)u32Fail64, (unsigned long)u32Fail224);
 }
 
-/* Hold off a whole-image verify pass until the radio has been quiet for
- * OTA_VERIFY_TX_SETTLE_MS - see that constant for the field evidence. The TX
- * correlation is established; the mechanism is not (see OTA_LORA_CHUNK_GAP_MS).
- * Bounded by OTA_VERIFY_TX_QUIET_MAX_MS: a busy radio must never stall a
- * campaign, and a pass spoiled anyway is still covered by the retry budget
- * above.
+/* Whole-image XOR verify, one retry.
  *
- * Costs nothing in the common case - if the radio is already quiet
- * LORARADIO_bTxQuiet() returns true on the first test and this returns
- * immediately without a single osDelay. */
-static void FOTA_vWaitRadioQuiet(void)
-{
-    uint32_t u32Start = osKernelGetTickCount();
-
-    while (!LORARADIO_bTxQuiet(OTA_VERIFY_TX_SETTLE_MS) &&
-           ((osKernelGetTickCount() - u32Start) < OTA_VERIFY_TX_QUIET_MAX_MS))
-        osDelay(20);
-
-    uint32_t u32Waited = osKernelGetTickCount() - u32Start;
-
-    /* Only worth a line when it actually gave up - a normal short wait is
-     * uninteresting and this runs on every verify attempt. */
-    if (!LORARADIO_bTxQuiet(OTA_VERIFY_TX_SETTLE_MS))
-        DBG_LOG("Fota: radio still busy after %lu ms - verifying anyway\r\n",
-                (unsigned long)u32Waited);
-}
-
-/* A full-image XOR pass can occasionally return a wrong value while the
- * stored bytes are actually fine, and an immediate re-read recovers the
- * correct one (matching known-good metadata/manifest). Tearing down a valid
- * image over a single flaky read was the actual root cause behind the
- * "corrupted every time, differently every time" symptom seen in the field —
- * not a real storage or LoRa-transfer bug. Retry the scan a bounded number
- * of times and accept the first pass that agrees with the expected value;
- * only report a genuine mismatch if every attempt fails to match (they don't
- * need to agree with each other — any single match is proof the bytes are
- * correct and this pass's read was the fluke).
+ * On frtag2 a pass could come back wrong while the stored bytes were fine: a
+ * TX firing inside the pass corrupted the bytes read back (see
+ * OTA_LORA_CHUNK_GAP_MS for the history). That version waited for the radio
+ * to go quiet before every pass and allowed eight. V3 RevA has been measured
+ * free of the fault, so a mismatch is now expected to be real; the single
+ * retry is only a cheap backstop, and it costs one extra pass (~95 ms at
+ * 12 MHz) on the failure path alone.
  *
- * WHAT IS KNOWN: corrupted passes coincide with an SX126x TX firing inside the
- * pass, seen in the field on 2026-08-31 on the V2 (frtag2) board (see
- * OTA_VERIFY_TX_SETTLE_MS for the evidence). WHAT IS NOT: why. The earlier
- * "TX sags the shared rail" story was never measured, and TX was not shown to
- * sag the rail; noise on the long MISO/MOSI traces over a non-continuous
- * ground plane is the likelier cause (see OTA_LORA_CHUNK_GAP_MS). Each attempt
- * therefore waits for the radio to go quiet first, which avoids the
- * TX-correlated window rather than just retrying past it; the retry budget
- * stays as the backstop for a TX that slips in anyway (the wait is bounded,
- * and carrier sense means the radio is never guaranteed quiet).
+ * Accept the first pass that agrees with the expected value; report a
+ * mismatch only if every attempt fails (they need not agree with each other).
  *
- * Earlier wording here asserted "a transient SPI/flash read glitch confirmed
- * on hardware". That was never established, and could not be: the old code
- * laundered read failures into a wrong checksum byte and discarded the failing
- * pass's value on the recovery path, so a transport failure and corrupted
- * bytes were indistinguishable. The FAILPASS line below is what separated
- * them — readOk=1/rdFails=0 proved every read succeeded and the bytes were
- * simply wrong, while txIntoPass put the PA inside the failing pass. Keep it:
- * it is cheap (failure path only) and it is what would identify a regression. */
-#define FOTA_XOR_VERIFY_MAX_ATTEMPTS  8U
+ * The FAILPASS line below stays. It is what separated a transport failure
+ * from corrupted bytes on frtag2 - readOk=1/rdFails=0 proved every read
+ * succeeded and the bytes were simply wrong, while txIntoPass put the PA
+ * inside the failing pass - and it is cheap (failure path only), so it is
+ * what would identify a regression. */
+#define FOTA_XOR_VERIFY_MAX_ATTEMPTS  2U
 
 static bool FOTA_bVerifyImageXorRetry(uint32_t u32Start, uint32_t u32Len,
                                        uint8_t u8Expected, uint8_t *pu8LastGot)
@@ -572,9 +533,6 @@ static bool FOTA_bVerifyImageXorRetry(uint32_t u32Start, uint32_t u32Len,
 
     for (uint8_t u8Attempt = 0U; u8Attempt < FOTA_XOR_VERIFY_MAX_ATTEMPTS; u8Attempt++)
     {
-        /* Wait out the TX-correlated window before reading, not after failing in it. */
-        FOTA_vWaitRadioQuiet();
-
         /* The continuous 224-byte read, matching the gap-free pattern the
          * bootloader and the clean PROBE use. */
         bool     bReadOk      = true;
@@ -955,8 +913,7 @@ bool FOTA_bUartAcquire(void)
     /* Cross-check against the logger's manifest-verified whole-image XOR-8
      * — catches corruption between the last per-block trailer check and
      * the final stored bytes (e.g. on the flash write/read-back path).
-     * Retried: see FOTA_bVerifyImageXorRetry — a single flaky read must
-     * not discard an otherwise-good freshly-acquired image. */
+     * See FOTA_bVerifyImageXorRetry for the retry budget. */
     if (!FOTA_bVerifyImageXorRetry(0U, u32Size, u8ExpectedXor, &u8Xor))
     {
         DBG_LOG("Fota: image XOR mismatch (stored=0x%02X, logger=0x%02X) - discarding\r\n",
@@ -1549,54 +1506,25 @@ static bool FOTA_bSendChunk(uint16_t u16Chunk, uint32_t u32ImageSize)
     FOTA_vPutU16(&au8Pkt[5], u16Chunk);
     au8Pkt[7] = u8Len;
 
-    /* Read, then verify by re-reading until FIVE consecutive passes agree,
-     * 50 ms apart. A fixed delay after the PRECEDING chunk's TX cannot be
-     * trusted: the radio task's CAD can back off for up to 5 s before the
-     * actual RF pulse fires, completely decoupled from when FOTA_bRadioTx()
-     * returns to this caller, and a flash read that lands too close to a
-     * TX has been seen to come back corrupted (observed on V2 hardware;
-     * the mechanism is untested and is not a proven rail sag, see
-     * OTA_LORA_CHUNK_GAP_MS). Confirmed on hardware (full-image PRE
-     * scan vs. this loop's TXC output, chunk-for-chunk) that even a
-     * 3-consecutive-match/40 ms check still lets one chunk in ~600 through
-     * with a stable-but-wrong value: the disturbance can hold a stable
-     * wrong byte for longer than that check's ~120 ms window and pass
-     * every one of its checks. Five matches spread over a
-     * longer window makes that coincidence far less likely; if it still
-     * never converges within the attempt budget, log it so a residual
-     * failure is visible instead of silently sending the last-read
-     * (possibly still-wrong) bytes. */
-    static uint8_t sau8Chunk[OTA_LORA_CHUNK_LEN];
-    static uint8_t sau8ChunkVerify[OTA_LORA_CHUNK_LEN];
-    if (!FOTA_bReadImage(u32Offset, sau8Chunk, u8Len))
+    /* One read. frtag2 re-read every chunk until five consecutive reads 50 ms
+     * apart agreed, because a flash read close to a TX could come back wrong
+     * on the V2 board; V3 RevA has been measured free of that (see
+     * OTA_LORA_CHUNK_GAP_MS), so the read is taken at its word. */
+    if (!FOTA_bReadImage(u32Offset, &au8Pkt[OTA_PKT_CHUNK_HDR_LEN], u8Len))
         return false;
-    uint8_t u8StableCount = 1U;
-    uint8_t u8Attempt;
-    for (u8Attempt = 0U; u8Attempt < 20U && u8StableCount < 5U; u8Attempt++)
-    {
-        osDelay(50U);
-        if (!FOTA_bReadImage(u32Offset, sau8ChunkVerify, u8Len))
-            return false;
-        if (memcmp(sau8Chunk, sau8ChunkVerify, u8Len) == 0)
-        {
-            u8StableCount++;
-        }
-        else
-        {
-            memcpy(sau8Chunk, sau8ChunkVerify, u8Len);
-            u8StableCount = 1U;   /* restart the run of agreements */
-        }
-    }
-    if (u8StableCount < 5U)
-    {
-        DBG_LOG("Fota: chunk %u never reached 5 stable reads (got %u) - "
-                "sending best-effort value\r\n",
-                (unsigned)u16Chunk, (unsigned)u8StableCount);
-    }
-    memcpy(&au8Pkt[OTA_PKT_CHUNK_HDR_LEN], sau8Chunk, u8Len);
 
     if (!FOTA_bRadioTx(au8Pkt, (uint8_t)(OTA_PKT_CHUNK_HDR_LEN + u8Len)))
         return false;
+
+    /* FOTA_bRadioTx only queues. Wait until the chunk has actually left the
+     * radio, then leave the receivers their gap. The old re-read loop (>=200
+     * ms) used to set the chunk rate; without this wait the next chunks would
+     * be read and queued faster than their ~185 ms of airtime and go out back
+     * to back, which is not what any secondary has been tested against. */
+    uint32_t u32Start = osKernelGetTickCount();
+    while (!LORARADIO_bTxQuiet(0U) &&
+           ((osKernelGetTickCount() - u32Start) < OTA_LORA_CHUNK_SENT_MAX_MS))
+        osDelay(5);
 
     osDelay(OTA_LORA_CHUNK_GAP_MS);
     return true;
@@ -1718,10 +1646,9 @@ void FOTA_vDistribute(void)
     }
 
     /* Re-verify our OWN stored copy immediately before every send, not just
-     * once at acquire time: a single scan can occasionally return a wrong
-     * value while the stored bytes are fine, and an immediate re-read recovers
-     * the correct value — see FOTA_bVerifyImageXorRetry. Only a mismatch that
-     * survives every retry means the primary's own copy has actually drifted. */
+     * once at acquire time: a staged image can sit in scratch for days of
+     * campaigns before it is distributed, and a secondary that installs a
+     * drifted copy cannot be updated again over the air. */
     uint8_t u8PreSendXor;
     bool bPreSendOk = FOTA_bVerifyImageXorRetry(0U, tMeta.u32SizeBytes, tMeta.u8Xor8, &u8PreSendXor);
 
@@ -1774,16 +1701,12 @@ void FOTA_vDistribute(void)
          * and faults are read-time; a nonzero count here would overturn that. */
         FOTA_vScanBlankRuns(tMeta.u32SizeBytes);
 
-        /* Do NOT erase on the first failures. The in-function retry budget
-         * only defends against a glitch WITHIN one verify pass; a
-         * TX-correlated read disturbance can just as easily spoil every
-         * attempt of a single pass while the stored bytes are perfectly fine
-         * — and this codebase has a documented TX-correlated flash-read
-         * problem (see OTA_LORA_CHUNK_GAP_MS; the mechanism is untested).
-         * Erasing on that evidence destroys a good image and forces a
-         * needless 100 kB re-download, which is exactly the loop one field
-         * primary got stuck in: verify-fail, erase, re-acquire, repeat, never
-         * distributing once.
+        /* Do NOT erase on the first failures - see
+         * OTA_PRESEND_FAIL_ERASE_THRESHOLD. On frtag2 a TX-correlated read
+         * disturbance could spoil every attempt of one verify while the
+         * stored bytes were fine, and a field primary looped verify-fail,
+         * erase, re-acquire, never distributing once. V3 RevA measured clean,
+         * but the streak still stops such a loop should a read problem return.
          *
          * So require the failure to repeat across SEPARATE campaigns before
          * wiping anything. Meanwhile the image stays put and simply isn't
@@ -1800,8 +1723,8 @@ void FOTA_vDistribute(void)
         }
         else
         {
-            DBG_LOG("Fota: keeping staged image - %u in-pass re-reads all failed, but that is "
-                    "one bad window; re-verifying next campaign (%u more before erase)\r\n",
+            DBG_LOG("Fota: keeping staged image - all %u verify passes failed; "
+                    "re-verifying next campaign (%u more before erase)\r\n",
                     (unsigned)FOTA_XOR_VERIFY_MAX_ATTEMPTS,
                     (unsigned)(OTA_PRESEND_FAIL_ERASE_THRESHOLD - u8PreSendFailStreak));
         }
@@ -2177,25 +2100,15 @@ void FOTA_vSecondaryReceive(void)
                  * whole-image XOR pass minutes later with no idea which
                  * chunk did it.
                  *
-                 * NOT an immediate back-to-back read: this chunk's write
-                 * happens right after the radio RX that delivered it, and
-                 * radio activity close to an SPI flash access has been seen
-                 * to corrupt it (TX-correlated on the primary side, see
-                 * FOTA_bSendChunk and OTA_LORA_CHUNK_GAP_MS; never tested
-                 * for RX). The old "RX/TX current draw sags the shared
-                 * supply rail" explanation is untested; noise on the long
-                 * MISO/MOSI traces is the likelier cause. A verify-read
-                 * sampled from inside that same disturbed window can
-                 * plateau on the same wrong bytes the write produced and
-                 * falsely "confirm" a bad write. Delay past
-                 * the settle window first, and if the read still disagrees,
-                 * don't just log it — re-write and re-verify, since the
-                 * data in flash may genuinely be wrong, not just misread. */
+                 * Read back immediately. frtag2 waited 40 ms first, to get
+                 * clear of radio activity that could corrupt a flash read on
+                 * the V2 board; V3 RevA has been measured free of that (see
+                 * OTA_LORA_CHUNK_GAP_MS). A disagreement is a real bad
+                 * write, so re-write and re-verify rather than just log. */
                 uint8_t au8Verify[OTA_LORA_CHUNK_LEN];
                 bool bWriteOk = false;
                 for (uint8_t u8WAttempt = 0U; u8WAttempt < 3U && !bWriteOk; u8WAttempt++)
                 {
-                    osDelay(40U);
                     bWriteOk = FOTA_bReadImage(u32Offset, au8Verify, u8ChunkMailLen) &&
                                (memcmp(au8Verify, au8ChunkMail, u8ChunkMailLen) == 0);
                     if (!bWriteOk && u8WAttempt < 2U)
@@ -2294,12 +2207,8 @@ void FOTA_vSecondaryReceive(void)
         }
     }
 
-    /* Retried, and each attempt waits for the radio to go quiet first: a TX
-     * firing inside a pass has been seen to corrupt the bytes read back while
-     * the stored image is fine (the mechanism is untested; see
-     * OTA_LORA_CHUNK_GAP_MS, OTA_VERIFY_TX_SETTLE_MS and
-     * FOTA_bVerifyImageXorRetry). Only a mismatch that survives every attempt
-     * is treated as a real failure. */
+    /* See FOTA_bVerifyImageXorRetry for the retry budget; a mismatch that
+     * survives it is treated as a real failure. */
     uint8_t u8Xor;
     bool bValid = FOTA_bVerifyImageXorRetry(0U, tPrep.u32ImageSize, tPrep.u8ImageXor, &u8Xor);
 

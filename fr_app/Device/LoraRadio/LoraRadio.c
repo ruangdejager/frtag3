@@ -122,10 +122,9 @@ static volatile bool    bTxInProgress      = false;
  * other owners whose normal teardown would otherwise sleep it mid-test. */
 static volatile bool    bKeepAwake         = false;
 
-/* Tick at which the PA last actually fired: the TX that OTA_LORA_CHUNK_GAP_MS
- * and OTA_VERIFY_TX_SETTLE_MS wait out, because flash reads issued too close
- * to a TX have been seen to come back corrupted (the mechanism is untested
- * and is not a proven rail sag; see OTA_LORA_CHUNK_GAP_MS in Fota_Config.h).
+/* Tick at which the PA last actually fired. Added on frtag2, where flash
+ * reads issued too close to a TX came back corrupted (see the history at
+ * OTA_LORA_CHUNK_GAP_MS in Fota_Config.h; V3 RevA measured free of it).
  *
  * This is the one timestamp nothing in the codebase recorded. Every existing
  * log line marks when a packet was *queued*, and queue time says nothing
@@ -146,6 +145,13 @@ static volatile uint32_t u32LastTxDoneTick = 0U;
  * idle. Anything timing a quiet window off the queue alone would sail straight
  * into that TX. */
 static volatile bool bTxInFlight = false;
+
+/* True only while the PA is keyed: set immediately before the blocking
+ * transmit call and cleared the moment it returns (TX done or timeout), so it
+ * excludes the carrier-sense time that bTxInFlight includes. Read by the bench
+ * flash stress mode 'z otx' (FrKernel.c) to tell a flash read that overlapped
+ * the PA burst from one issued just after it. */
+static volatile bool bPaActive = false;
 
 /* Chip power state as this layer last set it (see LORARADIO_bIsAsleep). True
  * from LORARADIO_vInit's sleep until the radio task's first wake. */
@@ -397,9 +403,11 @@ void LORARADIO_vRadioTask(void *arg)
                     {
                         au8Reply[u8ReplyLen] = LORARADIO_u8CRC8_Calculate(au8Reply, u8ReplyLen);
                         bTxInFlight = true;
+                        bPaActive   = true;
                         (void)LORARADIO_DRIVER_bTransmitPayloadEx(au8Reply, (uint8_t)(u8ReplyLen + 1U),
                                                                   LORA_FAST_REPLY_PREAMBLE_LENGTH,
                                                                   false);
+                        bPaActive   = false;
                         u32LastTxDoneTick = osKernelGetTickCount();
                         bTxInFlight       = false;
                     }
@@ -504,7 +512,9 @@ void LORARADIO_vRadioTask(void *arg)
                     continue;
                 }
 
+                bPaActive = true;
                 LORARADIO_DRIVER_bTransmitPayload(pkt.buffer, pkt.length);
+                bPaActive = false;
                 u32LastTxDoneTick = osKernelGetTickCount();
                 bTxInFlight       = false;
                 LORARADIO_DRIVER_vEnterRxMode(0x00);
@@ -785,6 +795,11 @@ uint32_t LORARADIO_u32GetLastTxTick(void)
     return u32LastTxDoneTick;
 }
 
+bool LORARADIO_bPaActive(void)
+{
+    return bPaActive;
+}
+
 bool LORARADIO_bTxQuiet(uint32_t u32SettleMs)
 {
     /* Ordered cheapest-first, and all three conditions are needed:
@@ -1020,9 +1035,11 @@ static void LORARADIO_vRunBeaconWindow(void)
         LORARADIO_u8CRC8_Calculate(au8WindowFrame, u8WindowFrameLen);
 
     bTxInFlight = true;
+    bPaActive   = true;
     const bool bSent = LORARADIO_DRIVER_bTransmitPayloadEx(au8WindowFrame,
                                                            (uint8_t)(u8WindowFrameLen + 1U),
                                                            LORA_PREAMBLE_LENGTH, false);
+    bPaActive   = false;
     bTxInFlight = false;
 
     if (bSent)

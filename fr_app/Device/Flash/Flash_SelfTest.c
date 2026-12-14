@@ -453,9 +453,7 @@ Flash_SelfTestResult_t FLASH_eSelfTest(void)
 
 #ifdef ENABLE_FLASH_STRESS_TEST
 
-bool FLASH_bStressTest(uint32_t u32Cycles,
-                       void (*pfnBetweenCycles)(void),
-                       Flash_StressStats_t *ptStats)
+bool FLASH_bStressBegin(Flash_StressStats_t *ptStats)
 {
     if (ptStats == NULL)
         return false;
@@ -479,36 +477,69 @@ bool FLASH_bStressTest(uint32_t u32Cycles,
     /* Clear the driver-level read-verify tally so what this run reports is
      * what this run caused. */
     (void)FLASH_u32GetAndClearReadCrcStats(NULL, NULL);
+    return true;
+}
 
-    for (uint32_t u32i = 1UL; u32i <= u32Cycles; u32i++)
+bool FLASH_bStressReadOnce(Flash_StressStats_t *ptStats)
+{
+    bool     bClean = false;
+    uint32_t u32i   = ++ptStats->u32Cycles;
+
+    memset(au8Actual, 0, sizeof(au8Actual));
+
+    const bool bRead = FLASH_vRead(FLASH_SELFTEST_ADDR, au8Actual,
+                                   FLASH_SELFTEST_PATTERN_LEN);
+
+    /* Attribute the driver's read-verify outcome to this read (and so to the
+     * caller's bucket) before anything else can add to it. */
+    uint16_t u16Retries = 0U, u16Fails = 0U;
+    (void)FLASH_u32GetAndClearReadCrcStats(&u16Retries, &u16Fails);
+    ptStats->u16DriverRetries = (uint16_t)(((uint32_t)ptStats->u16DriverRetries + u16Retries > UINT16_MAX)
+                              ? UINT16_MAX : (ptStats->u16DriverRetries + u16Retries));
+    ptStats->u16DriverFails   = (uint16_t)(((uint32_t)ptStats->u16DriverFails + u16Fails > UINT16_MAX)
+                              ? UINT16_MAX : (ptStats->u16DriverFails + u16Fails));
+
+    if (!bRead)
     {
-        memset(au8Actual, 0, sizeof(au8Actual));
-
-        if (!FLASH_vRead(FLASH_SELFTEST_ADDR, au8Actual, FLASH_SELFTEST_PATTERN_LEN))
+        ptStats->u32ReadFail++;
+        if (ptStats->u32FirstBadCycle == 0UL) ptStats->u32FirstBadCycle = u32i;
+    }
+    else
+    {
+        Flash_Mismatch_t eKind = FLASH_eClassify(au8Expected, au8Actual,
+                                                 FLASH_SELFTEST_PATTERN_LEN);
+        if (eKind != FLASH_MISMATCH_NONE)
         {
-            ptStats->u32ReadFail++;
+            ptStats->u32Mismatch++;
             if (ptStats->u32FirstBadCycle == 0UL) ptStats->u32FirstBadCycle = u32i;
+
+            switch (eKind)
+            {
+                case FLASH_MISMATCH_ALL_FF:  ptStats->u32AllFF++;   break;
+                case FLASH_MISMATCH_ALL_00:  ptStats->u32All00++;   break;
+                case FLASH_MISMATCH_SHIFTED: ptStats->u32Shifted++; break;
+                default:                     ptStats->u32Noise++;   break;
+            }
         }
         else
         {
-            Flash_Mismatch_t eKind = FLASH_eClassify(au8Expected, au8Actual,
-                                                     FLASH_SELFTEST_PATTERN_LEN);
-            if (eKind != FLASH_MISMATCH_NONE)
-            {
-                ptStats->u32Mismatch++;
-                if (ptStats->u32FirstBadCycle == 0UL) ptStats->u32FirstBadCycle = u32i;
-
-                switch (eKind)
-                {
-                    case FLASH_MISMATCH_ALL_FF:  ptStats->u32AllFF++;   break;
-                    case FLASH_MISMATCH_ALL_00:  ptStats->u32All00++;   break;
-                    case FLASH_MISMATCH_SHIFTED: ptStats->u32Shifted++; break;
-                    default:                     ptStats->u32Noise++;   break;
-                }
-            }
+            bClean = true;
         }
+    }
 
-        ptStats->u32Cycles = u32i;
+    return bClean;
+}
+
+bool FLASH_bStressTest(uint32_t u32Cycles,
+                       void (*pfnBetweenCycles)(void),
+                       Flash_StressStats_t *ptStats)
+{
+    if (!FLASH_bStressBegin(ptStats))
+        return false;
+
+    for (uint32_t u32i = 1UL; u32i <= u32Cycles; u32i++)
+    {
+        (void)FLASH_bStressReadOnce(ptStats);
 
         if (pfnBetweenCycles != NULL)
             pfnBetweenCycles();
@@ -520,12 +551,23 @@ bool FLASH_bStressTest(uint32_t u32Cycles,
         osDelay(1);
     }
 
-    (void)FLASH_u32GetAndClearReadCrcStats(&ptStats->u16DriverRetries,
-                                           &ptStats->u16DriverFails);
     return true;
 }
 
 #else  /* !ENABLE_FLASH_STRESS_TEST */
+
+bool FLASH_bStressBegin(Flash_StressStats_t *ptStats)
+{
+    if (ptStats != NULL)
+        memset(ptStats, 0, sizeof(*ptStats));
+    return false;
+}
+
+bool FLASH_bStressReadOnce(Flash_StressStats_t *ptStats)
+{
+    (void)ptStats;
+    return false;
+}
 
 bool FLASH_bStressTest(uint32_t u32Cycles,
                        void (*pfnBetweenCycles)(void),

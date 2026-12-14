@@ -165,15 +165,17 @@ uint16_t LORARADIO_u16GetAndClearTxStaleDrops(void);
  * tick arithmetic so wrap is handled. */
 uint32_t LORARADIO_u32GetLastTxTick(void);
 
+/* True only while the PA is keyed for a transmission (not during carrier
+ * sense, not after TX done). Bench diagnostic for the flash stress mode
+ * 'z otx', which uses it to sort each flash read into "during the PA burst"
+ * or "after it". Volatile read, no locking, safe to poll. */
+bool     LORARADIO_bPaActive(void);
+
 /* True when no PA pulse is pending or recent: nothing queued, nothing already
  * dequeued and awaiting carrier sense, and at least u32SettleMs has passed
- * since the last transmission actually fired.
- *
- * Exists for callers whose work is disturbed by a recent TX (TX-correlated
- * flash read corruption; the mechanism is untested, see
- * OTA_LORA_CHUNK_GAP_MS) rather than by radio airtime — specifically the
- * whole-image flash verify passes in Fota.c, where a TX landing mid-pass has
- * been seen to corrupt the bytes read back (see OTA_VERIFY_TX_SETTLE_MS).
+ * since the last transmission actually fired. With 0 it means "everything I
+ * queued has gone out": FOTA_bSendChunk uses it that way to pace chunks, and
+ * the flash stress mode 'z tx' to read straight after a TX.
  * Cheap: three reads of volatile state, no locking, safe to poll. */
 bool     LORARADIO_bTxQuiet(uint32_t u32SettleMs);
 

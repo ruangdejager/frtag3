@@ -207,36 +207,63 @@ typedef struct
 #define OTA_LORA_PREP_REPEATS     5U      /* OtaPrep announcements, 1 s apart  */
 #define OTA_LORA_PREP_GAP_MS      1000U
 
-/* Pause after each chunk TX, before the next chunk's flash read.
+/* Air gap between consecutive OtaChunks: FOTA_bSendChunk waits until a chunk
+ * has actually gone out (OTA_LORA_CHUNK_SENT_MAX_MS) and then pauses this
+ * long before reading and queueing the next one.
  *
- * This is the canonical write-up of the TX-correlated flash read problem;
- * every other site in the codebase that guards against it points here.
+ * Today this is receiver pacing and nothing else. It keeps the on-air spacing
+ * every secondary has been receiving since frtag2: ~185 ms of chunk airtime
+ * (OTA_PKT_CHUNK_HDR_LEN + OTA_LORA_CHUNK_LEN at SF7/BW250), then ~100 ms of
+ * silence in which the receiver writes and verifies the chunk and re-arms RX.
+ * Shortening it would speed up a distribution pass, but it changes what every
+ * secondary sees on the air and has to be proven with an end-to-end OTA first.
  *
- * It is not just radio pacing. On the V2 (frtag2) board, before the frtag3
- * fork, a flash read issued soon after a TX came back corrupted while the
+ * ---- History: the TX-correlated flash read problem (frtag2, V2 board) ----
+ *
+ * This constant used to be the canonical write-up of a hardware fault. On the
+ * V2 board, a flash read issued soon after a TX came back corrupted while the
  * stored bytes were fine. In an isolated single-TX bench test the read right
  * after the TX was wrong, a second back-to-back re-read was ALSO wrong and
  * different again, and a third read ~65 ms after the TX matched the known-good
- * value exactly. 15 ms of settle time was not enough; 100 ms gives comfortable
- * margin. The field evidence of 2026-08-31 (see OTA_VERIFY_TX_SETTLE_MS below)
- * and a chunk-for-chunk comparison of a full-image PRE scan against the
- * FOTA_bSendChunk output (see that function) tie the corruption to TX timing in
- * the same way. That correlation with TX timing is measured.
+ * value. In the field (2026-08-31) two pre-send whole-image verify passes came
+ * back wrong with every chunk read reporting success (readOk=1 rdFails=0
+ * hal=0, so corrupted bytes rather than a transport failure) and the PA firing
+ * inside the pass; and even a 3-consecutive-match/40 ms re-read check in
+ * FOTA_bSendChunk let about one chunk in 600 through with a stable but wrong
+ * value. The mechanism was never established: the "PA current spike sags the
+ * shared rail" story was never tested, and noise coupling onto the very long
+ * MISO/MOSI lines over a non-continuous ground plane was the likelier cause.
  *
- * The MECHANISM is not. This used to be written up as the SX126x PA's current
- * spike during TX sagging the shared supply rail. That theory was never
- * tested, and TX was never shown to sag the rail. The likelier cause is noise
- * coupling onto the very long MISO/MOSI lines, which run over a non-continuous
- * ground plane. None of that makes a TX harmless to a nearby flash read: the
- * observed corruption is real whatever the coupling path turns out to be.
+ * frtag2 worked around it in software: a five-agreeing-reads loop per chunk,
+ * a radio-quiet wait before every whole-image verify, eight verify attempts, a
+ * settle delay before the secondary's write-verify, and a driver-level
+ * read-twice-and-compare on every flash read (ENABLE_FLASH_READ_CRC).
  *
- * This delay, and every other quiet window, settle delay and retry count that
- * points here, is sized from the observed timing rather than from either
- * mechanism, so all of them are kept unchanged. V3 RevA (frtag3) is a new
- * layout running SPI2 at 12 MHz instead of V2's 750 kHz, and it has not yet
- * been characterised for this problem; until it has been shown to be free of
- * it, the guards stay. */
+ * V3 RevA (frtag3) is a new layout with the fault fixed in hardware, and it was
+ * characterised on 2026-12-14 with the kernel stress modes (Flash_SelfTest.c,
+ * FrKernel.c: 'z', 'z park', 'z tx', 'z otx'), raw reads with the driver
+ * read-verify off, on one primary (VDD 3.0 V) and one secondary (VDD 1.8 V).
+ * 'z otx' sends OtaChunk-sized frames and reads the reference page about once
+ * a millisecond while the PA is keyed and for 100 ms after. Per board: 1,000
+ * TX, ~185,000 reads during the PA burst, ~98,000 in the 100 ms after it,
+ * 22,000 quiet/park/post-TX reads - zero wrong bytes, zero read failures on
+ * either board. So the workarounds were removed; what remains (the verify
+ * retry, FOTA_bVerifyImageXorRetry's FAILPASS forensics, the PRE-SEND
+ * failure streak) is failure-path only and costs nothing on a good image.
+ * Not covered by that test: a primary seated on an fr9 rather than on the
+ * bench, and the old V2 failure itself - the harness did not exist on frtag2,
+ * so it was never shown to catch the fault it was built to look for. If the
+ * FAILPASS line ever reports readOk=1 with txIntoPass inside the pass, rerun
+ * 'z otx' on that board before suspecting anything else.
+ *
+ * The value is part of the copy of this file in ../frtag3_bootloader too (it
+ * does not use it); keep the two in step if it changes. */
 #define OTA_LORA_CHUNK_GAP_MS     100U
+/* Longest FOTA_bSendChunk waits for its chunk to leave the radio: carrier
+ * sense may hold a dequeued packet for up to LORA_TX_CARRIER_WAIT_MS (5 s,
+ * LoraRadio.c) before the ~185 ms of airtime. Past it the session goes on
+ * anyway; a chunk that was never sent is picked up by the repair pass. */
+#define OTA_LORA_CHUNK_SENT_MAX_MS 6000U
 #define OTA_LORA_POLL_TIMEOUT_MS  6000U   /* wait for one OtaReport. Needs to
                                              cover the primary's own poll TX
                                              sitting behind remaining chunks
@@ -271,15 +298,13 @@ typedef struct
 /* Consecutive PRE-SEND verify failures (each in a separate campaign) before
  * the primary gives up on its staged image and erases it to re-acquire.
  *
- * Deliberately not 1. The per-pass retry budget only rules out a glitch
- * within one verify; a TX-correlated read disturbance (see
- * OTA_LORA_CHUNK_GAP_MS; the mechanism is untested) can spoil a whole pass
- * while the stored bytes are fine, and erasing on that evidence throws away a
- * good 100 kB image and re-downloads it. A field primary looped exactly that
- * way — verify-fail, erase, re-acquire, repeat every few minutes, never
- * distributing once. Requiring the failure to reproduce across campaigns
- * separates a real corruption from a transient, and costs only a delayed
- * re-acquire when it is real. */
+ * Deliberately not 1. On frtag2 a TX-correlated read disturbance (see
+ * OTA_LORA_CHUNK_GAP_MS) could spoil every attempt of one verify while the
+ * stored bytes were fine, and a field primary looped on it - verify-fail,
+ * erase, re-acquire, repeat every few minutes, never distributing once. V3
+ * RevA has been measured free of that fault, but the streak is kept: it costs
+ * only a delayed re-acquire when an image really is bad, and it is what stops
+ * an erase loop if a read problem ever comes back. */
 #define OTA_PRESEND_FAIL_ERASE_THRESHOLD  3U
 #define OTA_LORA_SESSION_MAX_MS   (12UL * 60UL * 1000UL)
 
@@ -301,46 +326,5 @@ typedef struct
                                                      primary active" if heard this
                                                      recently (~one PREP burst:
                                                      REPEATS 5 * GAP 1000 ms)       */
-
-/* ---- Radio quiet window before a whole-image XOR verify pass ---------------
- *
- * A flash read issued too soon after a TX can read back corrupted bytes while
- * the stored bytes are fine. That is observed on hardware, not explained: see
- * OTA_LORA_CHUNK_GAP_MS above for the measurements (15 ms of settle was not
- * enough, ~65 ms was, 100 ms was called comfortable) and for what is and is
- * not known about the cause. The old "PA current spike sags the shared supply
- * rail" explanation was never tested and TX was not shown to sag the rail;
- * noise on the long MISO/MOSI traces over a non-continuous ground plane is the
- * likelier cause. Neither changes the behaviour here. At the 750 kHz SPI2
- * rate of the time, a whole-image XOR pass was ~1.5 s of gap-free reads
- * (~95 ms at today's 12 MHz, see FLASH_SPI_CLOCK_HZ), so a single TX landing
- * anywhere inside it spoiled the pass.
- *
- * SEEN IN THE FIELD, 2026-08-31 (V2 board): two bad pre-send passes, both with
- * every chunk read reporting success (readOk=1 rdFails=0 hal=0 - so corrupted
- * bytes, not a transport failure) and the PA firing 270 ms and 336 ms into a
- * ~1550 ms pass. The one campaign in the same run whose random backoff
- * happened to let the TimeSync transmit before the pass started verified first
- * time. This ties the corruption to TX timing; it does not identify the
- * mechanism.
- *
- * Note this cannot be fixed by reordering. The offending TX is not one the
- * FOTA code issues: DeviceDiscovery queues a TimeSync ~20 ms before calling
- * FOTA_vDistribute, MESHNETWORK_bSendPacket only stamps it with 20-1500 ms of
- * jitter, and the radio task fires the PA whenever carrier sense lets it. The
- * packet is already in flight before any FOTA code runs, so the verify has to
- * wait it out - the same thing every other whole-image read here already does. */
-#define OTA_VERIFY_TX_SETTLE_MS            150U   /* quiet time required before
-                                                     starting a pass; 1.5x the
-                                                     100 ms already judged
-                                                     comfortable margin for
-                                                     OTA_LORA_CHUNK_GAP_MS     */
-#define OTA_VERIFY_TX_QUIET_MAX_MS        1500U   /* stop waiting and verify
-                                                     anyway past this - just
-                                                     over MESH_TX_JITTER_MAX_MS.
-                                                     A busy radio must never
-                                                     stall a campaign; the
-                                                     retry budget still covers
-                                                     a spoiled pass.           */
 
 #endif /* WORKER_FOTA_FOTA_CONFIG_H_ */

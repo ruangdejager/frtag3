@@ -108,4 +108,21 @@ bool FLASH_bStressTest(uint32_t u32Cycles,
                        void (*pfnBetweenCycles)(void),
                        Flash_StressStats_t *ptStats);
 
+/* The same harness in pieces, for a caller that has to decide per read what
+ * it is measuring - the 'z otx' kernel mode, which sorts every read into
+ * "overlapped the PA burst" or "came just after it" and so cannot hand the
+ * loop to FLASH_bStressTest.
+ *
+ * FLASH_bStressBegin zeroes *ptStats, loads the expected pattern and checks
+ * the reference page holds it (false if not, as FLASH_bStressTest).
+ * FLASH_bStressReadOnce does one read of the reference page and adds its
+ * outcome to *ptStats: u32Cycles, the mismatch class, u32ReadFail, and the
+ * driver read-verify retries/fails that this read caused (taken from
+ * FLASH_u32GetAndClearReadCrcStats right after the read, so another task's
+ * read landing in between would be counted here too). u32FirstBadCycle is
+ * the stats' own cycle number. Returns true when the read succeeded and
+ * matched. Both are stubs returning false without ENABLE_FLASH_STRESS_TEST. */
+bool FLASH_bStressBegin(Flash_StressStats_t *ptStats);
+bool FLASH_bStressReadOnce(Flash_StressStats_t *ptStats);
+
 #endif /* DEVICE_FLASH_FLASH_SELFTEST_H_ */

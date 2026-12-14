@@ -48,7 +48,7 @@ static const FrkCmd_t s_atCmds[] = {
     { 'r', FRK_CMDF_SINGLE,                 "",          "force an ext-flash re-probe + bring-up" },
     { 'p', FRK_CMDF_SINGLE,                 "",          "run the ext-flash self-test now" },
 #ifdef ENABLE_FLASH_STRESS_TEST
-    { 'z', FRK_CMDF_SINGLE | FRK_CMDF_ARG,  "[tx|park] <N>", "read a known page N times (optionally TX / park between)" },
+    { 'z', FRK_CMDF_SINGLE | FRK_CMDF_ARG,  "[tx|park|otx] <N>", "read known page N times; tx/park between, otx: during OTA-size TX" },
 #endif
 
     /* ---- configuration / OTA ---- */

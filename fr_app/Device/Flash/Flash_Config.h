@@ -382,21 +382,23 @@
  * Probe and recovery policy
  *
  * Unchanged across both part changes. The reasoning is about the BOARD, not
- * about the flash: a single read was not trustworthy on frtag2, V3 RevA has
- * not yet been shown to be any different, and the driver has to survive that
- * without declaring a healthy chip dead.
+ * about the flash: a single read was not trustworthy on frtag2, and although
+ * V3 RevA measured clean under TX (2026-12-14), the driver still has to
+ * survive a one-off bad read without declaring a healthy chip dead.
  * -------------------------------------------------------------------------- */
 
 /* JEDEC-ID read attempts before declaring the part absent/faulty. A single
- * read was not trustworthy on frtag2 (V2) hardware, and V3 RevA has not yet
- * been shown to be any different: a transient can corrupt one read of
+ * read was not trustworthy on frtag2 (V2) hardware, and nothing is gained by
+ * trusting one on V3 RevA either: a transient can corrupt one read of
  * an otherwise healthy chip, and calling that "flash FAIL" is both wrong and
  * dangerous if anything acts on it. On frtag2 (V2) hardware the transients
  * correlated with radio TX and were blamed on supply-rail sag from a radio/GPS
  * current spike, but that mechanism was never tested and TX was not shown to
  * sag the rail; noise on the very long MISO/MOSI runs over a non-continuous
  * ground plane is the likelier cause (see OTA_LORA_CHUNK_GAP_MS in
- * Fota_Config.h). V3 RevA has not been characterised for it. */
+ * Fota_Config.h). V3 RevA showed no read faults under TX on 2026-12-14; the
+ * retries stay because they cost nothing on a healthy part and a one-off bad
+ * read should never declare the flash dead. */
 #define FLASH_JEDEC_READ_ATTEMPTS   5U
 
 /* Cooldown between automatic re-probes once the device has been declared
@@ -520,10 +522,11 @@
  *
  * 3. The strength of the internal WP#/HOLD# pull-ups (Table 1 says only
  *    "internally pulled high"). A weak pull-up on the unconnected HOLD# pad
- *    is a plausible coupling path for the TX-correlated read corruption this
- *    project is still chasing: HOLD# low pauses the transfer (§4.5) and the
- *    result would classify as "shifted" in Flash_SelfTest.
- *    TODO: bench - scope pin 7 during a LoRa TX burst.
+ *    was a candidate coupling path for frtag2's TX-correlated read
+ *    corruption: HOLD# low pauses the transfer (§4.5) and the result would
+ *    classify as "shifted" in Flash_SelfTest. V3 RevA showed no read faults
+ *    during or after TX on 2026-12-14 (see OTA_LORA_CHUNK_GAP_MS), so this is
+ *    only worth scoping if 'z otx' ever reports faults again.
  *
  * 4. Whether a 66h/99h software reset clears Power Supply Lock-Down
  *    (SRP1:SRP0 = 1:0). Table 5 note 1 names only a power cycle; §6.4.14 says

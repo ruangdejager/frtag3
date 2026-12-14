@@ -184,15 +184,13 @@
  * visible as a downstream checksum failure into a counted, loggable event with
  * an address attached - readable at any time with kernel command 'k'.
  *
- * Costs one extra read per FLASH_vRead. That is real on the OTA verify path
- * (~1900 reads per whole-image pass) and invisible everywhere else. Left ON
- * because frtag2 had an open defect whose whole difficulty is that corrupted
- * reads report success: flash reads issued soon after a radio TX came back
- * wrong (see OTA_LORA_CHUNK_GAP_MS in Fota_Config.h). The mechanism was never
- * established - the supply-rail-sag explanation is untested, and noise on the
- * long MISO/MOSI lines over a non-continuous ground plane is the likelier
- * cause - and the V3 RevA layout has not yet been shown to be free of it. */
-#define ENABLE_FLASH_READ_CRC
+ * Costs one extra read per FLASH_vRead (~1900 on each whole-image OTA verify
+ * pass). OFF: it was frtag2's guard against flash reads that came back wrong
+ * soon after a radio TX, and V3 RevA was measured free of that on 2026-12-14
+ * (see OTA_LORA_CHUNK_GAP_MS in Fota_Config.h). Kept as an option for
+ * diagnosing a board that shows read faults again; leave it off for a 'z'
+ * stress run, so a bad read shows up as "bad" instead of being retried away. */
+// #define ENABLE_FLASH_READ_CRC
 
 /* Console flash diagnostics: kernel command 'p' and
  * 'z [tx|park] <N>'. The stress loop is the harness for the
