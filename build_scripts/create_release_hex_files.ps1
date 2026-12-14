@@ -70,7 +70,16 @@ param (
     # firmware host repos. For a headless build feeding the production
     # station (production/provision_tag.ps1), which flashes the combined HEX;
     # an image that is not a release must not land in the OTA host repos.
-    [switch]$NoPublish
+    [switch]$NoPublish,
+    # Publish to frtag3-firmware-bench instead of frtag3-firmware. Only an
+    # in-house fr9 (fr9_application Release, SWITCH_FRTAGFOTA_INHOUSE_HOST)
+    # fetches from there, so this is how a test image reaches a primary that
+    # sits on an fr9 and cannot be flashed over SWD, without ever being offered
+    # to a field unit. The primary and its bootloader only take a version
+    # strictly newer than the installed one, so a bench image needs a version
+    # above the one on the primary - and a later field release must not reuse
+    # it with different bytes (the field publish refuses to, see below).
+    [switch]$Bench
  )
 
 $ErrorActionPreference = "Stop"
@@ -174,15 +183,14 @@ if ($is_bench_image -and -not $NoPublish) {
     Write-Host ""
 }
 
-# Destination: the frtag3 folder of the OTA host repo frtag-firmware-dev. A
-# separate local git repo this script only ever writes files into - see the
-# file-header note on why nothing here ever commits or pushes it.
-$publish_dirs = @(
-    "C:\Code\frtag-firmware-dev\frtag3-firmware"
-)
-# -NoPublish or a bench image: no destinations, so every publish loop below
-# does nothing.
-if ($NoPublish -or $is_bench_image) { $publish_dirs = @() }
+# Destination: the frtag3 folder of the OTA host repo frtag-firmware-dev, or
+# with -Bench its frtag3-firmware-bench folder. A separate local git repo this
+# script only ever writes files into - see the file-header note on why nothing
+# here ever commits or pushes it.
+$field_dir = "C:\Code\frtag-firmware-dev\frtag3-firmware"
+$bench_dir = "C:\Code\frtag-firmware-dev\frtag3-firmware-bench"
+$publish_dirs = @( $(if ($Bench) { $bench_dir } else { $field_dir }) )
+
 foreach ($publish_dir in $publish_dirs) {
     if (-Not (Test-Path $publish_dir)) {
         Write-Host "Publish dir $publish_dir does not exist - creating it (repo not initialised locally?)"
@@ -236,6 +244,23 @@ $crc_hex = ("{0:X8}" -f $crc)
 $xor8 = 0
 foreach ($b in $app_bin_bytes) { $xor8 = $xor8 -bxor $b }
 $xor8_hex = ("{0:X2}" -f $xor8)
+
+# One version number, one image. A field publish must not reuse a version a
+# bench image already went out under with different bytes, or a primary that
+# took the bench image would never be offered the field one (same version) and
+# the fleet would run two images under one number - the 2026-09-01 incident
+# again. Compared by the app bin's CRC-32.
+if ((-not $Bench) -and ($publish_dirs.Count -gt 0)) {
+    $bench_manifest = Join-Path $bench_dir "version.json"
+    if (Test-Path $bench_manifest) {
+        $bm = Get-Content $bench_manifest -Raw | ConvertFrom-Json
+        if (($bm.version -eq $version_str) -and ($bm.crc32 -ne $crc_hex)) {
+            Write-Host "ERROR: v$version_str went out as a bench image (crc32 $($bm.crc32)); this build is crc32 $crc_hex."
+            Write-Host "       Bump the version before publishing to the field host. Nothing was published."
+            exit 1
+        }
+    }
+}
 
 $manifest = [ordered]@{
     version = $version_str
@@ -314,7 +339,7 @@ if ($NoPublish) {
 } elseif ($is_bench_image) {
     Write-Host "Not published (bench image, FR9_LINK_ON_DEBUG_UART): no host repo was written."
 } else {
-    Write-Host "Published ($($app_bin_bytes.Length) B, CRC32=$crc_hex, XOR8=$xor8_hex):"
+    Write-Host "Published$(if ($Bench) { ' (BENCH host, in-house fr9s only)' }) ($($app_bin_bytes.Length) B, CRC32=$crc_hex, XOR8=$xor8_hex):"
     foreach ($publish_dir in $publish_dirs) {
         Write-Host "  $publish_dir\frtag3_${Major}_${Minor}_${Patch}.bin"
         Write-Host "  $publish_dir\version.json (v${version_str})"

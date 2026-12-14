@@ -121,7 +121,7 @@ producers never block on UART or flash:
 ## Versioning and build
 
 Version lives in `fr_app/inc/config/version_config.h` (`VERSION_SW_MAJOR/MINOR/PATCH`,
-currently 3.1.1). Bump policy follows the Farmranger coding standard section 12 — that
+currently 3.1.3). Bump policy follows the Farmranger coding standard section 12 — that
 document is external to this repo, so ask rather than infer version policy from the code.
 
 `version_config.c` places a `const FwVersion_t gFwVersion` in the linker's `.fw_info`
@@ -138,17 +138,23 @@ image's true version from the bytes themselves rather than from a filename or ma
    mismatch. This gate exists because on 2026-09-01 three releases produced identical size
    and xor8, and an old image was served under a new version number.
 4. Publishes the app-only `.bin` plus `version.json` into
-   `C:\Code\frtag-firmware-dev\frtag3-firmware`, the one frtag3 OTA host for field and
-   bench fr9s alike (GitHub Pages from that repo's `master`,
+   `C:\Code\frtag-firmware-dev\frtag3-firmware`, the frtag3 OTA host for field fr9s
+   (GitHub Pages from that repo's `master`,
    `https://ruangdejager.github.io/frtag-firmware-dev/frtag3-firmware/`). It writes files
    only — it never commits or pushes that repo; the user pushes `master` by hand. The fr9
-   serves a primary from this folder when it reports a 3.x version, and from the frtag2
-   hosts otherwise (`fr_app/inc/frtag_fota.h` in `../fr9_application`). The
+   serves a primary from this folder (an in-house fr9 from the bench folder, see 6) when it
+   reports a 3.x version, and from the frtag2 hosts otherwise (`fr_app/inc/frtag_fota.h` in `../fr9_application`). The
    `frtag3-firmware\` folders left in `farmranger-firmware` and `frtag-firmware-inhouse`
    are stale bench images that no fr9 ever fetched.
 5. Skips the publish (HEX files are still written) for a bench image: one whose bin
    contains `@FR>`, which is only compiled in with `FR9_LINK_ON_DEBUG_UART`. That option is
    off by default; turn it on only for an `fr9_sim.ps1` session.
+6. With `-Bench`, publishes to `frtag-firmware-dev\frtag3-firmware-bench` instead. Only an
+   in-house fr9 (fr9_application Release, `SWITCH_FRTAGFOTA_INHOUSE_HOST`) fetches frtag3
+   images from there, so this is how a test image reaches a primary that sits on an fr9 and
+   cannot be flashed over SWD. The primary and its bootloader take only a version strictly
+   newer than the installed one, so a bench image needs its own version number; a field
+   publish refuses to reuse a version that went out as a bench image with different bytes.
 
 The bootloader is its own repo, `../frtag3_bootloader` (forked from the retired
 `../frtag2_bootloader` on 2026-11-15). The script reads `Debug/frtag3_bootloader.hex` and
