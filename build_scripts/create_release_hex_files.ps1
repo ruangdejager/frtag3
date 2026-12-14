@@ -17,39 +17,44 @@
 #   Also removes CubeIDE's stock frtag3.hex / frtag3.bin from $mode\ so the
 #   folder only ever holds the versioned deliverables.
 #
-#   In each repo listed in $publish_dirs below (the public OTA host repo,
-#   plus the in-house and dev mirrors) — exactly two files per repo:
+#   In the folder listed in $publish_dirs below (the frtag3 OTA host,
+#   C:\Code\frtag-firmware-dev\frtag3-firmware, served at
+#   https://ruangdejager.github.io/frtag-firmware-dev/frtag3-firmware/) —
+#   exactly two files:
 #
 #     frtag3_<M>_<m>_<p>.bin           the versioned app image (raw binary)
 #                                      the OTA flow fetches over HTTP
 #     version.json                     manifest naming the .bin above
 #                                      {"version","file","size","crc32","xor"}
 #
-#   The host repos are:
+#   One host for every fr9, field and bench alike (2026-12-11). Until then the
+#   images also went into frtag3-firmware\ folders of farmranger-firmware and
+#   frtag-firmware-inhouse, and no fr9 fetched any of them: the fr9 only looked
+#   in frtag2-firmware\. The fr9 now picks the folder from the version the
+#   primary reports in AT+FWCHECK (fr9_application, fr_app/inc/frtag_fota.h):
+#   a 3.x primary is served from frtag-firmware-dev/frtag3-firmware.
+#   Publishing here is only a copy into a local working tree - nothing reaches
+#   a device until that repo is committed and pushed, so the host stays under
+#   exactly the manual control it always had.
 #
-#     C:\Code\farmranger-firmware\frtag3-firmware\      field units
-#     C:\Code\frtag-firmware-inhouse\frtag3-firmware\   older in-house bench units
-#     C:\Code\frtag-firmware-dev\frtag3-firmware\       in-house bench units
-#
-#   All get byte-identical artefacts. Which host a unit actually fetches
-#   from is decided at fr9 build time by SWITCH_FRTAGFOTA_INHOUSE_HOST
-#   (fr9_application, fr_app/inc/frtag_fota.h): set, it fetches from
-#   frtag-firmware-dev (fr9 builds before that change still use
-#   frtag-firmware-inhouse). Publishing here is only a copy
-#   into a local working tree - nothing reaches a device until that repo is
-#   committed and pushed, so the field host stays under exactly the manual
-#   control it always had.
+#   A bench image is never published: an image built with FR9_LINK_ON_DEBUG_UART
+#   (build_config.h) mirrors the fr9 link onto the debug UART for
+#   build_scripts/fr9_sim.ps1 and must not reach a deployed primary. The script
+#   recognises one from its bytes (the "@FR>" framing prefix is only compiled in
+#   with that option), still writes the HEX files and skips the publish, as
+#   -NoPublish does. On 2026-12-11 all three published 3.1.1 images turned out
+#   to be bench images, because the option was on by default.
 #
 #   NO latest*.bin/hex, NO _ota.* variants, NO combined _bl_* copies of the
 #   BIN in any publish repo — the OTA path only ever fetches the app-only
 #   BIN, and its filename comes from version.json's "file" field (fr9's
 #   TAGFOTA_pacManifestFile returns whatever the manifest names).
 #
-#   This script only ever writes files into those repos' working trees. It
+#   This script only ever writes files into that repo's working tree. It
 #   never runs git add/commit/push there, and never will — committing and
-#   pushing C:\Code\farmranger-firmware, C:\Code\frtag-firmware-inhouse and
-#   C:\Code\frtag-firmware-dev is a manual, deliberate step for a human, not something a build step
-#   does on every compile.
+#   pushing C:\Code\frtag-firmware-dev (its master branch is what GitHub Pages
+#   serves) is a manual, deliberate step for a human, not something a build
+#   step does on every compile.
 #
 # For a first-time programming of a fresh MCU: flash frtag3_<M>_<m>_<p>_bl_<b>.hex
 # — contains bootloader + application. After that every OTA update ships
@@ -147,17 +152,37 @@ if ($bin_version_str -ne $version_str) {
 }
 Write-Host "fw_info check OK: bin declares v$bin_version_str, matching version_config.h"
 
-# Destinations: every repo that mirrors the app-only .bin + version.json.
-# All are separate local git repos this script only ever writes files
-# into - see the file-header note on why nothing here ever commits or
-# pushes them.
+# ---- Bench gate: is this an FR9_LINK_ON_DEBUG_UART image? -------------------
+# Farmranger.c only compiles the "@FR>" framing prefix in with that option, so
+# its presence in the bytes marks a bench image (see the file header). Judged
+# from the bin, not from build_config.h, so a stale bin cannot slip past.
+$bench_marker = [System.Text.Encoding]::ASCII.GetBytes("@FR>")
+$is_bench_image = $false
+for ($i = 0; $i -le ($app_bin_bytes.Length - $bench_marker.Length); $i++) {
+    if ($app_bin_bytes[$i] -ne $bench_marker[0]) { continue }
+    $hit = $true
+    for ($k = 1; $k -lt $bench_marker.Length; $k++) {
+        if ($app_bin_bytes[$i + $k] -ne $bench_marker[$k]) { $hit = $false; break }
+    }
+    if ($hit) { $is_bench_image = $true; break }
+}
+if ($is_bench_image -and -not $NoPublish) {
+    Write-Host ""
+    Write-Host "*** BENCH IMAGE: built with FR9_LINK_ON_DEBUG_UART (build_config.h) ***"
+    Write-Host "    HEX files are written, but nothing is published to the OTA host."
+    Write-Host "    Comment the option out and rebuild to publish."
+    Write-Host ""
+}
+
+# Destination: the frtag3 folder of the OTA host repo frtag-firmware-dev. A
+# separate local git repo this script only ever writes files into - see the
+# file-header note on why nothing here ever commits or pushes it.
 $publish_dirs = @(
-    "C:\Code\farmranger-firmware\frtag3-firmware",
-    "C:\Code\frtag-firmware-inhouse\frtag3-firmware",
     "C:\Code\frtag-firmware-dev\frtag3-firmware"
 )
-# -NoPublish: no destinations, so every publish loop below does nothing.
-if ($NoPublish) { $publish_dirs = @() }
+# -NoPublish or a bench image: no destinations, so every publish loop below
+# does nothing.
+if ($NoPublish -or $is_bench_image) { $publish_dirs = @() }
 foreach ($publish_dir in $publish_dirs) {
     if (-Not (Test-Path $publish_dir)) {
         Write-Host "Publish dir $publish_dir does not exist - creating it (repo not initialised locally?)"
@@ -286,6 +311,8 @@ if ($has_bootloader) {
 }
 if ($NoPublish) {
     Write-Host "Not published (-NoPublish): no host repo was written."
+} elseif ($is_bench_image) {
+    Write-Host "Not published (bench image, FR9_LINK_ON_DEBUG_UART): no host repo was written."
 } else {
     Write-Host "Published ($($app_bin_bytes.Length) B, CRC32=$crc_hex, XOR8=$xor8_hex):"
     foreach ($publish_dir in $publish_dirs) {

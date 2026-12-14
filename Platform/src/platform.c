@@ -102,6 +102,19 @@ void PLATFORM_vHeartbeatDispatchTask(void *parameters)
          * true when no lock is held. */
         if (!SYSTEM_bCheckSleepModeStatus() && !DEBUG_bIsQuiet())
             DBG("\r\n");
+
+#ifdef ENABLE_STOP2_WAKE_STATS
+        /* Bench diagnostic (build_config.h): what ended each STOP2 entry, as
+         * per-minute deltas into the flash log. */
+        {
+            static uint32_t u32WakeStatTicks = 0U;
+            if (++u32WakeStatTicks >= 60U)
+            {
+                u32WakeStatTicks = 0U;
+                HAL_SYSTEM_vReportWakeStats();
+            }
+        }
+#endif
     }
 }
 

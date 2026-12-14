@@ -56,6 +56,91 @@ static volatile HalSystemSleepLed_e eSleepLed = HAL_SYSTEM_SLEEP_LED_RED;
 
 static uint8_t u8SleepPulseWakeCount = 0U;
 
+#ifdef ENABLE_STOP2_WAKE_STATS
+/* STOP2 wake statistics (build_config.h ENABLE_STOP2_WAKE_STATS). Written only
+ * in HAL_SYSTEM_vEnterStop2 with interrupts masked; read by
+ * HAL_SYSTEM_vReportWakeStats, which tolerates a count torn by one. Index 0 is
+ * a real STOP2 (C1STOP2F set on the way out), index 1 a fall-through (WFI
+ * returned at once on an interrupt that was already pending). */
+typedef enum
+{
+    WAKE_SRC_RTC_WKUP = 0,
+    WAKE_SRC_TIM16,
+    WAKE_SRC_TIM2,
+    WAKE_SRC_RADIO,
+    WAKE_SRC_SYSTICK,
+    WAKE_SRC_OTHER,
+    WAKE_SRC_NONE,      /* nothing pending at all - should not happen */
+    WAKE_SRC_COUNT
+} WakeSrc_e;
+
+static volatile uint32_t au32WakeEntries[2];
+static volatile uint32_t au32WakeSrc[2][WAKE_SRC_COUNT];
+static volatile uint32_t u32WakeOtherIspr[3];   /* OR of unexpected ISPR bits */
+
+static void HAL_SYSTEM_vTallyWake(void)
+{
+    const uint32_t u32Kind = (PWR->EXTSCR & PWR_EXTSCR_C1STOP2F) ? 0U : 1U;
+    PWR->EXTSCR = PWR_EXTSCR_C1CSSF;   /* clear the stop flags for the next entry */
+
+    au32WakeEntries[u32Kind]++;
+
+    bool bAny = false;
+    if (NVIC_GetPendingIRQ(RTC_WKUP_IRQn))      { au32WakeSrc[u32Kind][WAKE_SRC_RTC_WKUP]++; bAny = true; }
+    if (NVIC_GetPendingIRQ(TIM16_IRQn))         { au32WakeSrc[u32Kind][WAKE_SRC_TIM16]++;    bAny = true; }
+    if (NVIC_GetPendingIRQ(TIM2_IRQn))          { au32WakeSrc[u32Kind][WAKE_SRC_TIM2]++;     bAny = true; }
+    if (NVIC_GetPendingIRQ(SUBGHZ_Radio_IRQn))  { au32WakeSrc[u32Kind][WAKE_SRC_RADIO]++;    bAny = true; }
+    if (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk)     { au32WakeSrc[u32Kind][WAKE_SRC_SYSTICK]++;  bAny = true; }
+
+    uint32_t au32Known[3] = {0U, 0U, 0U};
+    au32Known[(uint32_t)RTC_WKUP_IRQn     >> 5] |= 1UL << ((uint32_t)RTC_WKUP_IRQn     & 31U);
+    au32Known[(uint32_t)TIM16_IRQn        >> 5] |= 1UL << ((uint32_t)TIM16_IRQn        & 31U);
+    au32Known[(uint32_t)TIM2_IRQn         >> 5] |= 1UL << ((uint32_t)TIM2_IRQn         & 31U);
+    au32Known[(uint32_t)SUBGHZ_Radio_IRQn >> 5] |= 1UL << ((uint32_t)SUBGHZ_Radio_IRQn & 31U);
+
+    bool bOther = false;
+    for (uint32_t i = 0U; i < 3U; i++)
+    {
+        uint32_t u32Rest = NVIC->ISPR[i] & ~au32Known[i];
+        if (u32Rest != 0U)
+        {
+            u32WakeOtherIspr[i] |= u32Rest;
+            bOther = true;
+        }
+    }
+    if (bOther) { au32WakeSrc[u32Kind][WAKE_SRC_OTHER]++; bAny = true; }
+    if (!bAny)    au32WakeSrc[u32Kind][WAKE_SRC_NONE]++;
+}
+
+void HAL_SYSTEM_vReportWakeStats(void)
+{
+    static uint32_t au32LastEntries[2];
+    static uint32_t au32LastSrc[2][WAKE_SRC_COUNT];
+    static const char * const apcKind[2] = { "stop2", "fallthru" };
+
+    for (uint32_t k = 0U; k < 2U; k++)
+    {
+        uint32_t d[WAKE_SRC_COUNT];
+        for (uint32_t s = 0U; s < WAKE_SRC_COUNT; s++)
+        {
+            uint32_t u32Now = au32WakeSrc[k][s];
+            d[s] = u32Now - au32LastSrc[k][s];
+            au32LastSrc[k][s] = u32Now;
+        }
+        uint32_t u32Now = au32WakeEntries[k];
+        uint32_t u32D   = u32Now - au32LastEntries[k];
+        au32LastEntries[k] = u32Now;
+
+        DBG_LOG("WAKESTAT %s n=%lu rtc=%lu tim16=%lu tim2=%lu radio=%lu systick=%lu other=%lu none=%lu\r\n",
+                apcKind[k], u32D,
+                d[WAKE_SRC_RTC_WKUP], d[WAKE_SRC_TIM16], d[WAKE_SRC_TIM2], d[WAKE_SRC_RADIO],
+                d[WAKE_SRC_SYSTICK], d[WAKE_SRC_OTHER], d[WAKE_SRC_NONE]);
+    }
+    DBG_LOG("WAKESTAT other ISPR %08lX %08lX %08lX\r\n",
+            u32WakeOtherIspr[0], u32WakeOtherIspr[1], u32WakeOtherIspr[2]);
+}
+#endif /* ENABLE_STOP2_WAKE_STATS */
+
 /* FreeRTOS tick count (1 tick = 1 ms) at the last 1 Hz RTC wakeup, written
  * from the RTC ISR. */
 static volatile uint32_t u32LastRtcTick = 0U;
@@ -267,6 +352,12 @@ void HAL_SYSTEM_vEnterStop2(void)
     HAL_GPIO_vOnSleep();
 
     HAL_PWREx_EnterSTOP2Mode(PWR_STOPENTRY_WFI);
+
+#ifdef ENABLE_STOP2_WAKE_STATS
+    /* Before SystemClock_Config: its HAL_InitTick restarts TIM16 and could
+     * pend a TIM16 update that had nothing to do with this wake. */
+    HAL_SYSTEM_vTallyWake();
+#endif
 
     SystemClock_Config();
 

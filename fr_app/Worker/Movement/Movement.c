@@ -75,36 +75,34 @@
  * animal with a cable. It only observes: the algorithm runs identically with
  * the stream on or off. Format in Movement.h (MOVE_vStartStream).
  *
- * Level LED (ENABLE_MOVE_LEVEL_LED, bench only)
- * ----------------------------------------------
- * The fr9's movement LED (move.c MOVE_vEvalMovementLevel, LED_YELLOW there),
- * for watching the trigger algorithm without a cable. Same rule, sample for
- * sample:
- *   - level at or above the zone's maxLevel, in an active day-time zone:
- *     LED on (only while the LED setting is on - the fr9's ee_ledsActive);
- *   - level at or above maxLevel outside an active zone: LED left as it is,
- *     like the window counter;
- *   - level below maxLevel: LED off.
- * So it is lit exactly while the samples are driving the max-level window
- * counter up. Unlike the fr9, the tag only evaluates samples in service, so
- * out of service the LED is off.
+ * Trigger LED (ENABLE_MOVE_TRIGGER_LED, bench only)
+ * ------------------------------------------------
+ * Blue lights for MOVE_TRIGGER_LED_ON_S (2 s) every time the high-activity
+ * trigger fires - each time the max-level window counter reaches maxWindow
+ * and MOVE_vEvalTrigger restarts it, held back or counted alike - so the
+ * trigger algorithm can be watched without a cable. It obeys the LED setting
+ * (the fr9's ee_ledsActive: code 61 keeps it dark). Triggers are only judged
+ * in service, so out of service it never lights.
  *
- * It is LED_AUX, blue on a secondary. On the fr9 that LED is the movement
- * LED's alone, and on this board blue is the one LED nothing routine drives -
+ * The first images of this option (2026-12-10) copied the fr9's movement LED
+ * (move.c MOVE_vEvalMovementLevel): lit per sample while the level sat at or
+ * above maxLevel, i.e. while the window counter was climbing. On the bench
+ * that lit on every bit of handling well before a trigger, and did not show
+ * when one actually happened, which is the thing being tuned; it was changed
+ * on 2026-12-11 to light on the trigger alone.
+ *
+ * It is LED_AUX, blue on a secondary: the one LED nothing routine drives -
  * only the radio test modes, and Movement keeps off it while one runs. The
- * first images of this option (2026-12-10) used green, and on the bench green
- * also lit with nothing moving: the GPS companion flash during the 300 s boot
- * fix, the shake-step flash and, in production sleep, the sleep indicator all
- * drive green on this board.
+ * very first images used green, and green also lit with nothing moving: the
+ * GPS companion flash during the 300 s boot fix, the shake-step flash and, in
+ * production sleep, the sleep indicator all drive green on this board.
  *
- * The one difference from the fr9 is timing. The fr9 runs this at 25 Hz in
- * real time; the tag sleeps in STOP2 between heartbeats while the
- * accelerometer fills its FIFO, and runs the whole second's batch through the
- * same rule at the 1 Hz wake. The pin is written once, with the state the
- * batch's last sample left, which is where the fr9's LED would be at that
- * moment; it then holds for the next second (GPIO levels are retained in
- * STOP2). The LED is therefore the fr9's LED, sampled once a second and a
- * second late.
+ * Timing: the tag sleeps in STOP2 between heartbeats while the accelerometer
+ * fills its FIFO, and runs the whole second's batch at the 1 Hz wake. A
+ * trigger anywhere in the batch lights the LED at the end of that wake; it
+ * holds through STOP2 (GPIO levels are retained) and goes off at the wake
+ * MOVE_TRIGGER_LED_ON_S later. The light is therefore up to a second late
+ * against the movement, and a trigger during the hold restarts the 2 s.
  */
 
 #include <stdbool.h>
@@ -199,10 +197,11 @@ static volatile uint32_t u32StreamEndTick = 0U;
 static uint32_t          u32StreamSamples = 0U;
 static move_stream_ctx_t StreamCtx;
 
-#ifdef ENABLE_MOVE_LEVEL_LED
-/* Movement level LED state (see the file header), decided per sample as on
- * the fr9 and written to the pin once per batch. */
-static bool bLevelLed = false;
+#ifdef ENABLE_MOVE_TRIGGER_LED
+/* Trigger LED (see the file header): 1 Hz wakes left to keep it lit. Set by a
+ * trigger in MOVE_vEvalTrigger, counted down and written to the pin once per
+ * batch in MOVE_vEvalMovementLevel. */
+static uint8_t u8TriggerLedS = 0U;
 #endif
 
 /* Gravity sequence detector */
@@ -462,12 +461,6 @@ static void MOVE_vEvalTrigger(uint8_t u8Level)
          * leaves the window counter exactly where it is. */
         if (!MOVE_bIsAlarmActiveNow()) return;
 
-#ifdef ENABLE_MOVE_LEVEL_LED
-        /* move.c: LED on, while the LED setting allows (ee_ledsActive). */
-        if (HAL_SYSTEM_bIndicatorLedsEnabled())
-            bLevelLed = true;
-#endif
-
         if (u16MaxLevelWindowTmr < UINT16_MAX) u16MaxLevelWindowTmr++;
         MoveWinA.u16TmrHwm = max(MoveWinA.u16TmrHwm, u16MaxLevelWindowTmr);
 
@@ -485,6 +478,13 @@ static void MOVE_vEvalTrigger(uint8_t u8Level)
         MoveWinA.u8HoldBackCnt = (uint8_t)bHoldFirst + (uint8_t)bHoldSecond;
         MoveWinA.u32StartTick  = osKernelGetTickCount();
 
+#ifdef ENABLE_MOVE_TRIGGER_LED
+        /* Trigger LED, held back or counted alike, while the LED setting
+         * allows (the fr9's ee_ledsActive). See the file header. */
+        if (HAL_SYSTEM_bIndicatorLedsEnabled())
+            u8TriggerLedS = MOVE_TRIGGER_LED_ON_S;
+#endif
+
         if (((MoveWinA.u8TriggerCnt == 1U) && bHoldFirst) ||
             ((MoveWinA.u8TriggerCnt == 2U) && bHoldSecond))
         {
@@ -500,9 +500,6 @@ static void MOVE_vEvalTrigger(uint8_t u8Level)
     }
     else
     {
-#ifdef ENABLE_MOVE_LEVEL_LED
-        bLevelLed = false;   /* move.c: LED off below maxLevel, unconditionally */
-#endif
         if (u16MaxLevelWindowTmr) u16MaxLevelWindowTmr--;
     }
 }
@@ -759,18 +756,22 @@ static void MOVE_vEvalMovementLevel(void)
             MOVE_vStreamSample();
     }
 
-#ifdef ENABLE_MOVE_LEVEL_LED
-    /* Level LED, see the file header: the state the batch's last sample left
-     * (MOVE_vEvalTrigger), written once - the GPIO level holds it through the
-     * STOP2 that follows. Out of service no sample is judged, so it is off. */
-    if (!bInService)
-        bLevelLed = false;
+#ifdef ENABLE_MOVE_TRIGGER_LED
+    /* Trigger LED, see the file header: lit for MOVE_TRIGGER_LED_ON_S wakes
+     * from the one whose batch triggered, written once per wake - the GPIO
+     * level holds it through the STOP2 that follows. Turning the LED setting
+     * off cuts a running hold short. */
+    if (!HAL_SYSTEM_bIndicatorLedsEnabled())
+        u8TriggerLedS = 0U;
+    bool bTriggerLed = (u8TriggerLedS > 0U);
+    if (bTriggerLed)
+        u8TriggerLedS--;
     /* A radio test owns LED_AUX while it runs (its TX flash, the carrier
-     * light) and turns it off when it ends; the next batch takes it back. */
+     * light) and turns it off when it ends; the next wake takes it back. */
     if (!RADIOTESTMODE_bActive())
     {
-        if (bLevelLed) MOVE_DRIVER_vLevelLedOn();
-        else           MOVE_DRIVER_vLevelLedOff();
+        if (bTriggerLed) MOVE_DRIVER_vTriggerLedOn();
+        else             MOVE_DRIVER_vTriggerLedOff();
     }
 #endif
 }

@@ -93,9 +93,14 @@
  * still see the tag; do not connect one to an image with this option, or the
  * tag hears two loggers answer.
  *
- * Off in every release image. Consumed by fr_app/Device/Farmranger/Farmranger.c
- * (both directions) and fr_app/Worker/FrKernel/FrKernel.c (the '@' routing). */
-#define FR9_LINK_ON_DEBUG_UART
+ * Off in every release image, and off by default since 2026-12-11: left on, it
+ * put bench images into every OTA host repo (all three published 3.1.1 images
+ * had it). Turn it on only for an fr9_sim.ps1 session, and off again after.
+ * build_scripts/create_release_hex_files.ps1 refuses to publish an image built
+ * with it (it spots the "@FR>" prefix in the bin).
+ * Consumed by fr_app/Device/Farmranger/Farmranger.c (both directions) and
+ * fr_app/Worker/FrKernel/FrKernel.c (the '@' routing). */
+// #define FR9_LINK_ON_DEBUG_UART
 
 /* --------------------------------------------------------------------------
  * Feature toggles
@@ -129,19 +134,32 @@
  * no RAM. */
 #define ENABLE_MOVEMENT_SENSOR_DATA_API
 
-/* Movement level LED, for testing the high-activity triggers on the bench:
- * the fr9's movement LED (move.c), on LED_AUX (blue on a secondary, which
- * nothing routine drives). Per accelerometer sample, on while the level is at
- * or above the day-time zone's maxLevel in an active zone, off below it - lit
- * exactly while the trigger window counter is climbing. It works in STOP2:
- * the FIFO is drained at every 1 Hz wake and the pin takes the state the
- * batch's last sample left. Like the fr9 it obeys the fr9 LED setting (code
- * 61 keeps it dark); a radio test (kernel B / C) has the LED while it runs.
- * Secondary only (Movement does not run on a primary). Needs ENABLE_LEDS.
+/* Movement trigger LED, for testing the high-activity triggers on the bench:
+ * LED_AUX (blue on a secondary, which nothing routine drives) lights for 2 s
+ * (MOVE_TRIGGER_LED_ON_S, Movement_Config.h) each time the trigger fires,
+ * held back or counted. It works in STOP2: the FIFO is drained at every 1 Hz
+ * wake, so the light comes up to a second after the movement. Like the fr9's
+ * LEDs it obeys the fr9 LED setting (code 61 keeps it dark); a radio test
+ * (kernel B / C) has the LED while it runs. Secondary only (Movement does not
+ * run on a primary). Needs ENABLE_LEDS.
  *
- * Off in every release image: a lit LED on an animal that is moving all day
- * costs battery. Consumed by fr_app/Worker/Movement/Movement.c. */
-#define ENABLE_MOVE_LEVEL_LED
+ * Off in every release image. Consumed by
+ * fr_app/Worker/Movement/Movement.c. */
+#define ENABLE_MOVE_TRIGGER_LED
+
+/* STOP2 wake statistics, for finding out what ends each deep sleep. Every
+ * HAL_SYSTEM_vEnterStop2() call is classified on the way out, before
+ * interrupts are unmasked: a real STOP2 (PWR C1STOP2F set) or a fall-through
+ * (WFI returned at once because an interrupt was already pending), and for
+ * each the pending NVIC sources are tallied (RTC wakeup, TIM16 HAL tick, TIM2,
+ * radio, SysTick, other). The heartbeat logs the per-minute deltas with
+ * DBG_LOG, so they reach the ext-flash log of a sleeping tag (dump with
+ * kernel 'a'). Added 2026-12-14: an idle primary flashed its sleep LED every
+ * 5 s instead of 10 s, i.e. about two STOP2 entries per heartbeat.
+ *
+ * Off in every release image. Consumed by Hal/src/hal_system.c and
+ * Platform/src/platform.c. */
+#define ENABLE_STOP2_WAKE_STATS
 
 /* --------------------------------------------------------------------------
  * External flash bring-up and diagnostics
@@ -296,8 +314,8 @@
 #endif
 /* The level LED is an LED: with ENABLE_LEDS off every BSP_LED_* call is a
  * no-op and the option would silently show nothing. */
-#if defined(ENABLE_MOVE_LEVEL_LED) && !defined(ENABLE_LEDS)
-#  error "build_config.h: ENABLE_MOVE_LEVEL_LED needs ENABLE_LEDS"
+#if defined(ENABLE_MOVE_TRIGGER_LED) && !defined(ENABLE_LEDS)
+#  error "build_config.h: ENABLE_MOVE_TRIGGER_LED needs ENABLE_LEDS"
 #endif
 
 #endif /* CONFIG_BUILD_CONFIG_H_ */

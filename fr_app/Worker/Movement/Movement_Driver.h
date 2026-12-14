@@ -49,10 +49,10 @@ static inline void MOVE_DRIVER_vLedOff(void)
         BSP_LED_Off(LED_RED);
 }
 
-/* Movement level LED (ENABLE_MOVE_LEVEL_LED): LED_AUX, blue on a secondary.
+/* Movement trigger LED (ENABLE_MOVE_TRIGGER_LED): LED_AUX, blue on a secondary.
  * Only the radio test modes drive it otherwise; Movement leaves it alone
  * while one runs (Movement.c). */
-#define MOVE_DRIVER_vLevelLedOn()           BSP_LED_On(LED_AUX)
-#define MOVE_DRIVER_vLevelLedOff()          BSP_LED_Off(LED_AUX)
+#define MOVE_DRIVER_vTriggerLedOn()         BSP_LED_On(LED_AUX)
+#define MOVE_DRIVER_vTriggerLedOff()        BSP_LED_Off(LED_AUX)
 
 #endif /* WORKER_MOVEMENT_MOVEMENT_DRIVER_H_ */

@@ -136,6 +136,14 @@
 #define MOVE_STREAM_DEFAULT_MIN      10U
 #define MOVE_STREAM_MAX_MIN          60U
 
+/* Trigger LED (ENABLE_MOVE_TRIGGER_LED, build_config.h): seconds blue stays
+ * lit after a high-activity trigger. Counted in 1 Hz wakes, so it is exactly
+ * this many seconds of light, up to a second after the triggering sample.
+ * Long enough to catch from across the bench, short enough that the next
+ * trigger - at least maxWindow (1 s minimum, 15 s default) of high level
+ * later - shows as a new flash. */
+#define MOVE_TRIGGER_LED_ON_S        2U
+
 /* Gravity sequence detector */
 #define MOVE_SEQ_GRAV_TH              50    /* |dcLevel| > this → axis carries gravity  */
 #define MOVE_SEQ_GRAV_NULL            10    /* |dcLevel| < this → axis is free          */

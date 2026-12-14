@@ -87,4 +87,13 @@ void HAL_SYSTEM_vSetMeasureIndicator(bool bActive);
 void HAL_SYSTEM_vSetIndicatorLedsEnabled(bool bEnabled);
 bool HAL_SYSTEM_bIndicatorLedsEnabled(void);
 
+#include "build_config.h"
+#ifdef ENABLE_STOP2_WAKE_STATS
+/* Bench diagnostic (build_config.h): logs, with DBG_LOG, what ended each
+ * STOP2 entry since the previous call - real STOP2 vs fall-through, and the
+ * NVIC sources pending at the wake. Task context; the heartbeat calls it once
+ * a minute. */
+void HAL_SYSTEM_vReportWakeStats(void);
+#endif
+
 #endif /* INC_HAL_SYSTEM_H_ */
