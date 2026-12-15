@@ -56,6 +56,11 @@ static volatile HalSystemSleepLed_e eSleepLed = HAL_SYSTEM_SLEEP_LED_RED;
 
 static uint8_t u8SleepPulseWakeCount = 0U;
 
+/* Battery-sample indication. bMeasureOwner latches on the first call: from
+ * then on the STOP2 pulse comes from the measurement, not the wake divider. */
+static volatile bool bMeasureOwner  = false;
+static volatile bool bMeasureActive = false;
+
 #ifdef ENABLE_STOP2_WAKE_STATS
 /* STOP2 wake statistics (build_config.h ENABLE_STOP2_WAKE_STATS). Written only
  * in HAL_SYSTEM_vEnterStop2 with interrupts masked; read by
@@ -77,6 +82,15 @@ typedef enum
 static volatile uint32_t au32WakeEntries[2];
 static volatile uint32_t au32WakeSrc[2][WAKE_SRC_COUNT];
 static volatile uint32_t u32WakeOtherIspr[3];   /* OR of unexpected ISPR bits */
+
+/* For the sleep-LED cadence question (an idle primary flashing every 5 s, not
+ * 10 s): fallback pulses actually lit, and 1 Hz RTC heartbeat ticks, so the
+ * per-minute report can put pulses, heartbeats and STOP2 entries side by side.
+ * The fallback pulse counts every return from HAL_SYSTEM_vEnterStop2 -
+ * fall-throughs included - so two entries per heartbeat would halve its
+ * period. */
+static volatile uint32_t u32SleepPulsesLit = 0U;
+static volatile uint32_t u32RtcTicksSeen   = 0U;
 
 static void HAL_SYSTEM_vTallyWake(void)
 {
@@ -112,6 +126,8 @@ static void HAL_SYSTEM_vTallyWake(void)
     if (!bAny)    au32WakeSrc[u32Kind][WAKE_SRC_NONE]++;
 }
 
+static uint32_t u32LastEntriesSum = 0U;   /* for the WAKESTAT led line */
+
 void HAL_SYSTEM_vReportWakeStats(void)
 {
     static uint32_t au32LastEntries[2];
@@ -138,6 +154,24 @@ void HAL_SYSTEM_vReportWakeStats(void)
     }
     DBG_LOG("WAKESTAT other ISPR %08lX %08lX %08lX\r\n",
             u32WakeOtherIspr[0], u32WakeOtherIspr[1], u32WakeOtherIspr[2]);
+
+    /* Sleep-LED cadence: expected 6 pulses a minute (one per
+     * SLEEP_PULSE_WAKE_DIVIDER entries at one entry per heartbeat). 12 with
+     * ~120 entries for ~60 rtc ticks means two STOP2 entries per heartbeat;
+     * the stop2/fallthru lines above say which kind the extra one is.
+     * measOwner=1 means the battery worker drives the pulse instead (a
+     * secondary), and pulses here should then be 0. */
+    {
+        static uint32_t u32LastPulses = 0U, u32LastRtc = 0U;
+        const uint32_t u32P = u32SleepPulsesLit, u32R = u32RtcTicksSeen;
+        DBG_LOG("WAKESTAT led pulses=%lu rtcTicks=%lu entries=%lu measOwner=%u divider=%u\r\n",
+                (unsigned long)(u32P - u32LastPulses), (unsigned long)(u32R - u32LastRtc),
+                (unsigned long)((au32WakeEntries[0] + au32WakeEntries[1]) - u32LastEntriesSum),
+                (unsigned)(bMeasureOwner ? 1U : 0U), (unsigned)SLEEP_PULSE_WAKE_DIVIDER);
+        u32LastPulses     = u32P;
+        u32LastRtc        = u32R;
+        u32LastEntriesSum = au32WakeEntries[0] + au32WakeEntries[1];
+    }
 }
 #endif /* ENABLE_STOP2_WAKE_STATS */
 
@@ -145,10 +179,6 @@ void HAL_SYSTEM_vReportWakeStats(void)
  * from the RTC ISR. */
 static volatile uint32_t u32LastRtcTick = 0U;
 
-/* Battery-sample indication. bMeasureOwner latches on the first call: from
- * then on the STOP2 pulse comes from the measurement, not the wake divider. */
-static volatile bool bMeasureOwner  = false;
-static volatile bool bMeasureActive = false;
 
 /* GPS-powered indication: while the GNSS module is on, the companion LED
  * (the one that isn't the sleep indicator) flashes in step with the
@@ -213,6 +243,9 @@ void HAL_SYSTEM_vSetGpsActive(bool bActive)
 void HAL_SYSTEM_vOnRtcTick(void)
 {
     u32LastRtcTick = (uint32_t)xTaskGetTickCountFromISR();
+#ifdef ENABLE_STOP2_WAKE_STATS
+    u32RtcTicksSeen++;
+#endif
 }
 
 void HAL_SYSTEM_vSetMeasureIndicator(bool bActive)
@@ -418,6 +451,9 @@ void HAL_SYSTEM_vEnterStop2(void)
     {
         u8SleepPulseWakeCount = 0U;
         HAL_SYSTEM_vSleepLedOn();
+#ifdef ENABLE_STOP2_WAKE_STATS
+        u32SleepPulsesLit++;
+#endif
     }
 }
 
