@@ -58,7 +58,7 @@ work to concentrate in `Hal/`.
 | --- | --- |
 | `Device/` | Peripheral drivers owned by this board: `Acc`, `Flash`, `Gps`, `LoraRadio`, `Farmranger` (UART link to the fr9 board). Bus I/O via `Hal/`, plus device protocol and health/retry logic. |
 | `Worker/` | Subsystems with their own lifecycle or state machine: `Battery`, `Fota`, `FrKernel`, `LoRaWan`, `MeshNetwork`, `Movement`, `Power`, `SolarPower`. Built on one or more Devices. `LoRaWan` (ported from frtag2 `feature/mode`) is the secondary's LoRaWAN uplink to TTN on top of ST's LoRaMac in `Middlewares/Third_Party/LoRaWAN`; its OTAA keys go in the git-ignored `fr_app/Worker/LoRaWan/lorawan_keys.h` (`build_scripts/new_lorawan_keys.ps1` writes it with a random AppKey, or copy `lorawan_keys_template.h`), and its DevNonce journal lives in ext-flash sectors 0x7D000-0x7EFFF (`LORAWAN_NVM_SECTOR0/1_ADDR`, `Services/Log/Log.h`); a join is only sent once its DevNonce is written and read back, and kernel `W` leaves the journal alone. The discovery mode is advanced (mesh) or LoRaWAN. frtag3 has no basic mode but frtag2 does, so the wire values are split (fr9 codes 60/61 advanced, 62/63 basic, 64/65 LoRaWAN; AT+SETREQ 4th field; TimeSync flag bit2) and frtag3 runs basic as advanced - see `DiscoveryMode_e` in `MeshNetwork.h`. The fr9's LED setting (code 60 on / 61 off in `movementAlarm.middayZoneLevels.minWindow`, AT+SETREQ 5th field, TimeSync flag bit3 = off) keeps the routine LEDs dark (sleep indicator, GPS flash, shake flash; RAM only, on at every boot) - see `HAL_SYSTEM_vSetIndicatorLedsEnabled`. Kernel `d`/`m` set the interval/mode and `lock` pins them against fr9/TimeSync until `unlock` or a reboot; kernel `l` prints the DevEUI. Kernel `g [min|off]` (UART only, secondary) streams `Movement`'s per-sample filter signals as `MV,` CSV lines at 25 Hz for trigger tuning; format in `Movement.h`. Bench option `ENABLE_MOVE_TRIGGER_LED` (`build_config.h`) lights blue (`LED_AUX`, which nothing routine drives; a radio test has it while it runs) for 2 s (`MOVE_TRIGGER_LED_ON_S`) on every high-activity trigger, held back or counted; set at the 1 Hz wake whose FIFO batch triggered and held through STOP2. Triggers count in every day-time zone (`dayTimeActive` default 0x0FFFFFFF); the `movementAlarm` block is re-seeded from the firmware defaults at boot while `has_movementAlarm` is false, so a stored record does not pin old defaults. |
-| `Tasks/` | Outermost application behaviour: `DeviceDiscovery` (the main AppTask — primary/secondary campaign loop, radio scheduling, drives Fota and MeshNetwork sessions) and `RadioTest` (`RadioTestMode.c`: runtime RSSI test measured by an external signal-strength meter, kernel `B` or `B gps`, ended by shake, UART `Q` or a 1 h limit; it replaced the tag-to-tag range test `R`. Kernel `C [min]` is a continuous-wave carrier (default 1 min, max 5) for bench RF measurements, sharing the same gates and exits; not a separate build). |
+| `Tasks/` | Outermost application behaviour: `DeviceDiscovery` (the main AppTask — primary/secondary campaign loop, radio scheduling, drives Fota and MeshNetwork sessions) and `RadioTest` (`RadioTestMode.c`: runtime RSSI test measured by an external signal-strength meter, kernel `B` or `B gps`, ended by the 5-position wake sequence (the "shake" in its replies; `Movement.c`, a plain shake does not count), UART `Q` or a 1 h limit; it replaced the tag-to-tag range test `R`. Kernel `C [min]` is a continuous-wave carrier (default 1 min, max 5) for bench RF measurements, sharing the same gates and exits; not a separate build). |
 | `Services/` | Application services used across modules: `Debug` (raw debug transport, USART2), `Log` (circular text log on the external NOR flash), `SelfTest` (boot-time peripheral smoke tests, reported on the green LED and over FrKernel). |
 | `inc/`, `src/` | Cross-cutting glue that is not a module: `main.c`, `init.c` (boot sequencer), `DbgLog`, `flashLog`, `math_func`, `time_driver`, `uart_callbacks`, `inc/config/` build and version headers. |
 | `settings/` | `settings_default.c/h` — the persisted-settings struct and its compile-time defaults. |
@@ -121,7 +121,7 @@ producers never block on UART or flash:
 ## Versioning and build
 
 Version lives in `fr_app/inc/config/version_config.h` (`VERSION_SW_MAJOR/MINOR/PATCH`,
-currently 3.1.5). Bump policy follows the Farmranger coding standard section 12 — that
+currently 3.1.6). Bump policy follows the Farmranger coding standard section 12 — that
 document is external to this repo, so ask rather than infer version policy from the code.
 
 `version_config.c` places a `const FwVersion_t gFwVersion` in the linker's `.fw_info`
@@ -137,24 +137,33 @@ image's true version from the bytes themselves rather than from a filename or ma
 3. Verifies the built `.bin`'s embedded `.fw_info` matches `version_config.h` and aborts on
    mismatch. This gate exists because on 2026-09-01 three releases produced identical size
    and xor8, and an old image was served under a new version number.
-4. Publishes the app-only `.bin` plus `version.json` into
-   `C:\Code\frtag-firmware-dev\frtag3-firmware`, the frtag3 OTA host for field fr9s
+4. Release channels: **dev** (an `FR9_LINK_ON_DEBUG_UART` image, SWD or `fr9_sim.ps1` only,
+   never published), **staging** (`-Staging`) and **production** (the default). These
+   replaced the old names on 2026-12-15: bench image = dev, bench host / in-house fr9 =
+   staging, field = production. Plain "bench" elsewhere still means the physical test bench.
+   A production publish writes the app-only `.bin` plus `version.json` into
+   `C:\Code\frtag-firmware-dev\frtag3-firmware`, the frtag3 production OTA host
    (GitHub Pages from that repo's `master`,
-   `https://ruangdejager.github.io/frtag-firmware-dev/frtag3-firmware/`). It writes files
-   only — it never commits or pushes that repo; the user pushes `master` by hand. The fr9
-   serves a primary from this folder (an in-house fr9 from the bench folder, see 6) when it
-   reports a 3.x version, and from the frtag2 hosts otherwise (`fr_app/inc/frtag_fota.h` in `../fr9_application`). The
-   `frtag3-firmware\` folders left in `farmranger-firmware` and `frtag-firmware-inhouse`
-   are stale bench images that no fr9 ever fetched.
-5. Skips the publish (HEX files are still written) for a bench image: one whose bin
+   `https://ruangdejager.github.io/frtag-firmware-dev/frtag3-firmware/`). The repo keeps
+   its old `-dev` name although it serves production: the URL is in every deployed fr9.
+   The script writes files only — it never commits or pushes that repo; the user pushes
+   `master` by hand. The fr9 serves a primary from this folder (a staging fr9 from the
+   staging folder, see 6) when it reports a 3.x version, and from the frtag2 hosts
+   otherwise (`fr_app/inc/frtag_fota.h` in `../fr9_application`). The `frtag3-firmware\`
+   folders left in `farmranger-firmware` and `frtag-firmware-inhouse` are stale dev images
+   that no fr9 ever fetched.
+5. Skips the publish (HEX files are still written) for a dev image: one whose bin
    contains `@FR>`, which is only compiled in with `FR9_LINK_ON_DEBUG_UART`. That option is
    off by default; turn it on only for an `fr9_sim.ps1` session.
-6. With `-Bench`, publishes to `frtag-firmware-dev\frtag3-firmware-bench` instead. Only an
-   in-house fr9 (fr9_application Release, `SWITCH_FRTAGFOTA_INHOUSE_HOST`) fetches frtag3
-   images from there, so this is how a test image reaches a primary that sits on an fr9 and
-   cannot be flashed over SWD. The primary and its bootloader take only a version strictly
-   newer than the installed one, so a bench image needs its own version number; a field
-   publish refuses to reuse a version that went out as a bench image with different bytes.
+6. With `-Staging`, publishes to `frtag-firmware-dev\frtag3-firmware-staging` instead. Only
+   a staging fr9 (fr9_application Release, `SWITCH_FRTAGFOTA_STAGING_HOST`) fetches frtag3
+   images from there, so this is how an image reaches a primary that sits on an fr9 and
+   cannot be flashed over SWD. Staging fr9s built before the rename read the old
+   `frtag3-firmware-bench` folder; while it exists, `-Staging` writes it too, so delete it
+   once every staging fr9 is updated. The primary and its bootloader take only a version
+   strictly newer than the installed one, so a staging image needs its own version number;
+   a production publish refuses to reuse a version that went out to either staging folder
+   with different bytes.
 
 The bootloader is its own repo, `../frtag3_bootloader` (forked from the retired
 `../frtag2_bootloader` on 2026-11-15). The script reads `Debug/frtag3_bootloader.hex` and

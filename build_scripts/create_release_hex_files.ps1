@@ -17,33 +17,44 @@
 #   Also removes CubeIDE's stock frtag3.hex / frtag3.bin from $mode\ so the
 #   folder only ever holds the versioned deliverables.
 #
-#   In the folder listed in $publish_dirs below (the frtag3 OTA host,
-#   C:\Code\frtag-firmware-dev\frtag3-firmware, served at
-#   https://ruangdejager.github.io/frtag-firmware-dev/frtag3-firmware/) —
-#   exactly two files:
+#   In the folder(s) listed in $publish_dirs below (the frtag3 production OTA
+#   host, C:\Code\frtag-firmware-dev\frtag3-firmware, served at
+#   https://ruangdejager.github.io/frtag-firmware-dev/frtag3-firmware/, or with
+#   -Staging the staging host beside it) — exactly two files:
 #
 #     frtag3_<M>_<m>_<p>.bin           the versioned app image (raw binary)
 #                                      the OTA flow fetches over HTTP
 #     version.json                     manifest naming the .bin above
 #                                      {"version","file","size","crc32","xor"}
 #
-#   One host for every fr9, field and bench alike (2026-12-11). Until then the
-#   images also went into frtag3-firmware\ folders of farmranger-firmware and
-#   frtag-firmware-inhouse, and no fr9 fetched any of them: the fr9 only looked
-#   in frtag2-firmware\. The fr9 now picks the folder from the version the
-#   primary reports in AT+FWCHECK (fr9_application, fr_app/inc/frtag_fota.h):
-#   a 3.x primary is served from frtag-firmware-dev/frtag3-firmware.
+#   Release channels (named 2026-12-15; before that: bench image, bench host,
+#   in-house fr9, field):
+#     dev        an image built with FR9_LINK_ON_DEBUG_UART, flashed over SWD
+#                or run against fr9_sim.ps1. Never published (see below).
+#     staging    -Staging: frtag-firmware-dev/frtag3-firmware-staging, read
+#                only by a staging fr9 (fr9_application Release configuration,
+#                SWITCH_FRTAGFOTA_STAGING_HOST), to prove an image through the
+#                real OTA path on our own units before production gets it.
+#     production the default: frtag-firmware-dev/frtag3-firmware, read by
+#                every other fr9.
+#   The host repo is still called frtag-firmware-dev although it serves
+#   production: its name is in every deployed fr9's URL, so renaming it would
+#   cut the fleet off. The fr9 picks the folder from the version the primary
+#   reports in AT+FWCHECK (fr9_application, fr_app/inc/frtag_fota.h): a 3.x
+#   primary is served from a frtag3 folder. Until 2026-12-11 images also went
+#   into frtag3-firmware\ folders of farmranger-firmware and
+#   frtag-firmware-inhouse, which no fr9 ever fetched.
 #   Publishing here is only a copy into a local working tree - nothing reaches
 #   a device until that repo is committed and pushed, so the host stays under
 #   exactly the manual control it always had.
 #
-#   A bench image is never published: an image built with FR9_LINK_ON_DEBUG_UART
+#   A dev image is never published: an image built with FR9_LINK_ON_DEBUG_UART
 #   (build_config.h) mirrors the fr9 link onto the debug UART for
 #   build_scripts/fr9_sim.ps1 and must not reach a deployed primary. The script
 #   recognises one from its bytes (the "@FR>" framing prefix is only compiled in
 #   with that option), still writes the HEX files and skips the publish, as
 #   -NoPublish does. On 2026-12-11 all three published 3.1.1 images turned out
-#   to be bench images, because the option was on by default.
+#   to be dev images, because the option was on by default.
 #
 #   NO latest*.bin/hex, NO _ota.* variants, NO combined _bl_* copies of the
 #   BIN in any publish repo — the OTA path only ever fetches the app-only
@@ -71,15 +82,16 @@ param (
     # station (production/provision_tag.ps1), which flashes the combined HEX;
     # an image that is not a release must not land in the OTA host repos.
     [switch]$NoPublish,
-    # Publish to frtag3-firmware-bench instead of frtag3-firmware. Only an
-    # in-house fr9 (fr9_application Release, SWITCH_FRTAGFOTA_INHOUSE_HOST)
-    # fetches from there, so this is how a test image reaches a primary that
-    # sits on an fr9 and cannot be flashed over SWD, without ever being offered
-    # to a field unit. The primary and its bootloader only take a version
-    # strictly newer than the installed one, so a bench image needs a version
-    # above the one on the primary - and a later field release must not reuse
-    # it with different bytes (the field publish refuses to, see below).
-    [switch]$Bench
+    # Publish to the staging host (frtag3-firmware-staging) instead of
+    # production (frtag3-firmware). Only a staging fr9 (fr9_application
+    # Release, SWITCH_FRTAGFOTA_STAGING_HOST) fetches from there, so this is
+    # how an image reaches a primary that sits on an fr9 and cannot be flashed
+    # over SWD, without ever being offered to a production unit. The primary
+    # and its bootloader only take a version strictly newer than the installed
+    # one, so a staging image needs a version above the one on the primary -
+    # and a later production release must not reuse it with different bytes
+    # (the production publish refuses to, see below).
+    [switch]$Staging
  )
 
 $ErrorActionPreference = "Stop"
@@ -161,35 +173,52 @@ if ($bin_version_str -ne $version_str) {
 }
 Write-Host "fw_info check OK: bin declares v$bin_version_str, matching version_config.h"
 
-# ---- Bench gate: is this an FR9_LINK_ON_DEBUG_UART image? -------------------
+# ---- Dev gate: is this an FR9_LINK_ON_DEBUG_UART image? ---------------------
 # Farmranger.c only compiles the "@FR>" framing prefix in with that option, so
-# its presence in the bytes marks a bench image (see the file header). Judged
+# its presence in the bytes marks a dev image (see the file header). Judged
 # from the bin, not from build_config.h, so a stale bin cannot slip past.
-$bench_marker = [System.Text.Encoding]::ASCII.GetBytes("@FR>")
-$is_bench_image = $false
-for ($i = 0; $i -le ($app_bin_bytes.Length - $bench_marker.Length); $i++) {
-    if ($app_bin_bytes[$i] -ne $bench_marker[0]) { continue }
+$dev_marker = [System.Text.Encoding]::ASCII.GetBytes("@FR>")
+$is_dev_image = $false
+for ($i = 0; $i -le ($app_bin_bytes.Length - $dev_marker.Length); $i++) {
+    if ($app_bin_bytes[$i] -ne $dev_marker[0]) { continue }
     $hit = $true
-    for ($k = 1; $k -lt $bench_marker.Length; $k++) {
-        if ($app_bin_bytes[$i + $k] -ne $bench_marker[$k]) { $hit = $false; break }
+    for ($k = 1; $k -lt $dev_marker.Length; $k++) {
+        if ($app_bin_bytes[$i + $k] -ne $dev_marker[$k]) { $hit = $false; break }
     }
-    if ($hit) { $is_bench_image = $true; break }
+    if ($hit) { $is_dev_image = $true; break }
 }
-if ($is_bench_image -and -not $NoPublish) {
+if ($is_dev_image -and -not $NoPublish) {
     Write-Host ""
-    Write-Host "*** BENCH IMAGE: built with FR9_LINK_ON_DEBUG_UART (build_config.h) ***"
+    Write-Host "*** DEV IMAGE: built with FR9_LINK_ON_DEBUG_UART (build_config.h) ***"
     Write-Host "    HEX files are written, but nothing is published to the OTA host."
     Write-Host "    Comment the option out and rebuild to publish."
     Write-Host ""
 }
 
-# Destination: the frtag3 folder of the OTA host repo frtag-firmware-dev, or
-# with -Bench its frtag3-firmware-bench folder. A separate local git repo this
-# script only ever writes files into - see the file-header note on why nothing
-# here ever commits or pushes it.
-$field_dir = "C:\Code\frtag-firmware-dev\frtag3-firmware"
-$bench_dir = "C:\Code\frtag-firmware-dev\frtag3-firmware-bench"
-$publish_dirs = @( $(if ($Bench) { $bench_dir } else { $field_dir }) )
+# Destination: the production folder of the OTA host repo frtag-firmware-dev,
+# or with -Staging its staging folder. A separate local git repo this script
+# only ever writes files into - see the file-header note on why nothing here
+# ever commits or pushes it.
+#
+# Staging fr9s built before 2026-12-15 read frtag3-firmware-bench, the staging
+# folder's old name. While that folder exists a staging publish writes it too,
+# so those fr9s keep getting staging images until they are updated; delete the
+# folder (and push) once every staging fr9 runs a build that reads
+# frtag3-firmware-staging, and this script stops writing it.
+$production_dir     = "C:\Code\frtag-firmware-dev\frtag3-firmware"
+$staging_dir        = "C:\Code\frtag-firmware-dev\frtag3-firmware-staging"
+$staging_legacy_dir = "C:\Code\frtag-firmware-dev\frtag3-firmware-bench"
+if ($Staging) {
+    $publish_dirs = @($staging_dir)
+    if (Test-Path $staging_legacy_dir) { $publish_dirs += $staging_legacy_dir }
+} else {
+    $publish_dirs = @($production_dir)
+}
+# -NoPublish and a dev image write nothing into any host repo. This line went
+# missing when -Bench was added (513ef1d, 2026-12-14), and from then on both
+# still published to the production folder while printing "Not published" -
+# found 2026-12-15 with an unreleased 3.1.4 sitting in frtag3-firmware\.
+if ($NoPublish -or $is_dev_image) { $publish_dirs = @() }
 
 foreach ($publish_dir in $publish_dirs) {
     if (-Not (Test-Path $publish_dir)) {
@@ -245,18 +274,20 @@ $xor8 = 0
 foreach ($b in $app_bin_bytes) { $xor8 = $xor8 -bxor $b }
 $xor8_hex = ("{0:X2}" -f $xor8)
 
-# One version number, one image. A field publish must not reuse a version a
-# bench image already went out under with different bytes, or a primary that
-# took the bench image would never be offered the field one (same version) and
-# the fleet would run two images under one number - the 2026-09-01 incident
-# again. Compared by the app bin's CRC-32.
-if ((-not $Bench) -and ($publish_dirs.Count -gt 0)) {
-    $bench_manifest = Join-Path $bench_dir "version.json"
-    if (Test-Path $bench_manifest) {
-        $bm = Get-Content $bench_manifest -Raw | ConvertFrom-Json
-        if (($bm.version -eq $version_str) -and ($bm.crc32 -ne $crc_hex)) {
-            Write-Host "ERROR: v$version_str went out as a bench image (crc32 $($bm.crc32)); this build is crc32 $crc_hex."
-            Write-Host "       Bump the version before publishing to the field host. Nothing was published."
+# One version number, one image. A production publish must not reuse a
+# version a staging image already went out under with different bytes, or a
+# primary that took the staging image would never be offered the production
+# one (same version) and the fleet would run two images under one number - the
+# 2026-09-01 incident again. Compared by the app bin's CRC-32, against both
+# staging folders (the legacy one holds the images staged before the rename).
+if ((-not $Staging) -and ($publish_dirs.Count -gt 0)) {
+    foreach ($sd in @($staging_dir, $staging_legacy_dir)) {
+        $staging_manifest = Join-Path $sd "version.json"
+        if (-Not (Test-Path $staging_manifest)) { continue }
+        $sm = Get-Content $staging_manifest -Raw | ConvertFrom-Json
+        if (($sm.version -eq $version_str) -and ($sm.crc32 -ne $crc_hex)) {
+            Write-Host "ERROR: v$version_str went out as a staging image (crc32 $($sm.crc32), $sd); this build is crc32 $crc_hex."
+            Write-Host "       Bump the version before publishing to production. Nothing was published."
             exit 1
         }
     }
@@ -336,10 +367,10 @@ if ($has_bootloader) {
 }
 if ($NoPublish) {
     Write-Host "Not published (-NoPublish): no host repo was written."
-} elseif ($is_bench_image) {
-    Write-Host "Not published (bench image, FR9_LINK_ON_DEBUG_UART): no host repo was written."
+} elseif ($is_dev_image) {
+    Write-Host "Not published (dev image, FR9_LINK_ON_DEBUG_UART): no host repo was written."
 } else {
-    Write-Host "Published$(if ($Bench) { ' (BENCH host, in-house fr9s only)' }) ($($app_bin_bytes.Length) B, CRC32=$crc_hex, XOR8=$xor8_hex):"
+    Write-Host "Published to $(if ($Staging) { 'STAGING (staging fr9s only)' } else { 'PRODUCTION' }) ($($app_bin_bytes.Length) B, CRC32=$crc_hex, XOR8=$xor8_hex):"
     foreach ($publish_dir in $publish_dirs) {
         Write-Host "  $publish_dir\frtag3_${Major}_${Minor}_${Patch}.bin"
         Write-Host "  $publish_dir\version.json (v${version_str})"

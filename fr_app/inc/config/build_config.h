@@ -70,7 +70,7 @@
 // #define DEBUG_OUTPUT_USB               /* not yet implemented -- stub bodies only */
 
 /* --------------------------------------------------------------------------
- * fr9 link on the debug UART (bench only)
+ * fr9 link on the debug UART (dev images only)
  *
  * A primary's link to the fr9 is USART1 on J5 plus the PA0 wake line. With
  * this option the primary also carries that link over the debug UART, so a PC
@@ -93,9 +93,10 @@
  * still see the tag; do not connect one to an image with this option, or the
  * tag hears two loggers answer.
  *
- * Off in every release image, and off by default since 2026-12-11: left on, it
- * put bench images into every OTA host repo (all three published 3.1.1 images
- * had it). Turn it on only for an fr9_sim.ps1 session, and off again after.
+ * An image built with it is a dev image: never published to staging or
+ * production. Off by default since 2026-12-11: left on, it put dev images into
+ * every OTA host repo (all three published 3.1.1 images had it). Turn it on
+ * only for an fr9_sim.ps1 session, and off again after.
  * build_scripts/create_release_hex_files.ps1 refuses to publish an image built
  * with it (it spots the "@FR>" prefix in the bin).
  * Consumed by fr_app/Device/Farmranger/Farmranger.c (both directions) and
@@ -145,7 +146,7 @@
  *
  * Off in every release image. Consumed by
  * fr_app/Worker/Movement/Movement.c. */
-#define ENABLE_MOVE_TRIGGER_LED
+// #define ENABLE_MOVE_TRIGGER_LED
 
 /* STOP2 wake statistics, for finding out what ends each deep sleep. Every
  * HAL_SYSTEM_vEnterStop2() call is classified on the way out, before
@@ -159,7 +160,7 @@
  *
  * Off in every release image. Consumed by Hal/src/hal_system.c and
  * Platform/src/platform.c. */
-#define ENABLE_STOP2_WAKE_STATS
+// #define ENABLE_STOP2_WAKE_STATS
 
 /* --------------------------------------------------------------------------
  * External flash bring-up and diagnostics
@@ -192,12 +193,15 @@
  * stress run, so a bad read shows up as "bad" instead of being retried away. */
 // #define ENABLE_FLASH_READ_CRC
 
-/* Console flash diagnostics: kernel command 'p' and
- * 'z [tx|park] <N>'. The stress loop is the harness for the
+/* Console flash stress test: kernel command 'z [tx|park|otx] <N>' ('p', the
+ * read-only self-test, is always built). The stress loop is the harness for the
  * post-TX read corruption - it takes a callback so the disturbance under
  * investigation is injectable rather than hard-wired, which is what lets a TX,
- * a power-down cycle and a quiet baseline be compared against each other. */
-#define ENABLE_FLASH_STRESS_TEST
+ * a power-down cycle and a quiet baseline be compared against each other.
+ *
+ * Off in production images: a dev tool ('z otx' keys the PA for minutes), and
+ * a returned unit gets a dev image on the bench anyway. */
+// #define ENABLE_FLASH_STRESS_TEST
 
 /* --------------------------------------------------------------------------
  * Mesh
@@ -220,8 +224,10 @@
  *     deep. The cleanest single measure of node saturation, and deliberately
  *     NOT in the production tally (see u16StatTxDropped, where counting
  *     back-pressure would make the number climb when things are working).
+ *
+ * Off in production images; turn on for a field-test build.
  */
-#define ENABLE_MESH_DIAG_COUNTERS
+// #define ENABLE_MESH_DIAG_COUNTERS
 
 /*
  * Per-packet mesh logging: TX queued, TX sent, and "... seen before" dedup

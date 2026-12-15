@@ -17,7 +17,7 @@
  * The bits are set on the CALLER thread (osThreadGetId() at enqueue time)
  * so that ATSend() is safely re-entrant from different calling tasks.
  *
- * Bench build: with FR9_LINK_ON_DEBUG_UART (build_config.h) the link is also
+ * Dev build: with FR9_LINK_ON_DEBUG_UART (build_config.h) the link is also
  * carried over the debug UART, so a PC (build_scripts/fr9_sim.ps1) can play
  * the fr9. Everything the tag sends goes through FARMRANGER_vTx and everything
  * it receives through FARMRANGER_bReadByte, which is where the two paths meet.
@@ -115,7 +115,7 @@ static uint32_t u32FrWakeLowTick;
 /* ---- Device state ---- */
 bool bFRDeviceOn;
 
-/* ---- fr9 link on the debug UART (FR9_LINK_ON_DEBUG_UART, bench only) ----
+/* ---- fr9 link on the debug UART (FR9_LINK_ON_DEBUG_UART, dev images only) ----
  * See the option in build_config.h for the framing. The PC's lines reach
  * FARMRANGER_vSimRxLine() on the FrKernel task, which turns them back into the
  * bytes an fr9 would have sent and queues them here; the RX task drains this
@@ -276,7 +276,7 @@ static void FARMRANGER_vSimTx(const uint8_t *pu8Data, uint16_t u16Len, bool bBin
 }
 #endif /* FR9_LINK_ON_DEBUG_UART */
 
-/* One received byte for the RX task: USART1 first, then - in the bench build -
+/* One received byte for the RX task: USART1 first, then - in a dev build -
  * whatever the simulated fr9 queued. */
 static bool FARMRANGER_bReadByte(uint8_t *pu8Byte)
 {
@@ -289,7 +289,7 @@ static bool FARMRANGER_bReadByte(uint8_t *pu8Byte)
 #endif
 }
 
-/* Send to the fr9: USART1 always, and the debug UART as well in the bench
+/* Send to the fr9: USART1 always, and the debug UART as well in a dev
  * build. bBinary picks the hex framing for the AT+BLOG payload. */
 static void FARMRANGER_vTx(const uint8_t *pu8Data, uint16_t u16Len, bool bBinary)
 {
@@ -734,7 +734,7 @@ bool FARMRANGER_bRequestSettings(uint8_t *pu8Interval,
 #ifndef FR9_LINK_ON_DEBUG_UART
 #define FR_LOG_ROW_GAP_MS 10U
 #else
-/* Bench build: each chunk also goes out on the debug UART as ~100 characters
+/* Dev build: each chunk also goes out on the debug UART as ~100 characters
  * of hex, ~9 ms at 115200 on a line it shares with the debug log. 30 ms keeps
  * those lines from piling up in the 1 KB DbgLog ring, which drops whole
  * messages when full - and a dropped chunk fails the upload's CRC. */
