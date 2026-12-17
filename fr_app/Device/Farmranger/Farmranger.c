@@ -17,6 +17,19 @@
  * The bits are set on the CALLER thread (osThreadGetId() at enqueue time)
  * so that ATSend() is safely re-entrant from different calling tasks.
  *
+ * A flag only says "look": which request finished, and how, is read from
+ * the sequence-numbered result under xATLock (see FARMRANGER_bATSend). A
+ * request's command text and parser context live on its caller's stack, so
+ * the handler touches them only while that caller is still waiting
+ * (u32ATLiveSeq), and only with xATLock held. 2026-12-17 incident: on an fr9
+ * with no network time the caller's 2 s AT+TSREQ wait ran out a few ms before
+ * the handler's own, so the handler's late TIMEOUT flag was taken as the
+ * answer to the next request (AT+SETREQ "failed" at once) and the handler
+ * then copied the fr9's settings line into the returned caller's respBuf -
+ * stack that by then held DEVICE_DISCOVERY_vSendTS. The primary faulted and
+ * the IWDG reset it ~30 s after every boot, for as long as the fr9 had no
+ * time.
+ *
  * Dev build: with FR9_LINK_ON_DEBUG_UART (build_config.h) the link is also
  * carried over the debug UART, so a PC (build_scripts/fr9_sim.ps1) can play
  * the fr9. Everything the tag sends goes through FARMRANGER_vTx and everything
@@ -157,7 +170,33 @@ typedef struct {
     size_t         outLen;
     osThreadId_t   caller;
     uint32_t       timeout;     /* ms — 1 tick == 1 ms */
+    uint32_t       seq;         /* FARMRANGER_bATSend's request number, never 0 */
 } ATReq_t;
+
+/* Extra time the caller waits beyond a request's own timeout. The handler
+ * starts its clock only once it has dequeued the request and sent the
+ * command, so without a margin the caller gives up first and the handler's
+ * verdict arrives after it has left - the race described at the top of this
+ * file. With it the handler's verdict is always what ends a request; the
+ * caller's own timeout is only the backstop for a handler that never got to
+ * it. 250 ms covers the longest command on the wire (~5 ms at 115200) many
+ * times over. */
+#define FR_AT_CALLER_MARGIN_MS  250U
+
+/* Request bookkeeping shared by the caller(s) and the handler task, all
+ * guarded by xATLock:
+ *   u32ATLiveSeq  - the request whose caller is still waiting (0 = none). The
+ *                   handler sends its command and runs its parser only while
+ *                   it is still live, so nothing writes to a caller's stack
+ *                   after that caller has returned.
+ *   u32ATDoneSeq / bATDoneOk - the verdict of the last request the handler
+ *                   finished; a caller takes a verdict only for its own seq,
+ *                   so a late flag from an earlier request is ignored. */
+static osMutexId_t xATLock;
+static uint32_t    u32ATSeqNext;
+static uint32_t    u32ATLiveSeq;
+static uint32_t    u32ATDoneSeq;
+static bool        bATDoneOk;
 
 /* ---- UART handle ---- */
 struct _farmranger_s {
@@ -312,6 +351,8 @@ void FARMRANGER_vInit(void)
 
     xLineQueue       = osMessageQueueNew(FR_LINE_QUEUE_DEPTH, sizeof(FrRxLine_t), NULL);
     xATQueue         = osMessageQueueNew(4, sizeof(ATReq_t), NULL);
+    xATLock          = osMutexNew(NULL);
+    configASSERT(xATLock        != NULL);
 
     configASSERT(xLineQueue     != NULL);
     configASSERT(xATQueue       != NULL);
@@ -528,6 +569,13 @@ static bool FARMRANGER_bATSend(const char *cmd,
                                void *context,
                                uint32_t timeout)
 {
+    (void)osMutexAcquire(xATLock, osWaitForever);
+    if (++u32ATSeqNext == 0U)
+        u32ATSeqNext = 1U;              /* 0 means "no request" */
+    uint32_t u32Seq = u32ATSeqNext;
+    u32ATLiveSeq = u32Seq;
+    (void)osMutexRelease(xATLock);
+
     ATReq_t req = {
         .cmd     = cmd,
         .parser  = parser,
@@ -536,26 +584,62 @@ static bool FARMRANGER_bATSend(const char *cmd,
         .outLen  = outLen,
         .caller  = osThreadGetId(),
         .timeout = timeout,
+        .seq     = u32Seq,
     };
 
-    /* Clear any stale AT notification flags on this thread. Do NOT drain
-     * xLineQueue here -- the AT handler resets it after dequeueing this
-     * request, and doing it here as well would race with anything already
-     * in flight from the caller task's own perspective. */
+    /* Clear any stale AT notification flags on this thread. A flag that still
+     * lands later, from a request that ended before this one, is harmless:
+     * the verdict below is matched on seq. Do NOT drain xLineQueue here --
+     * the AT handler resets it after dequeueing this request, and doing it
+     * here as well would race with anything already in flight from the
+     * caller task's own perspective. */
     osThreadFlagsClear(FR_AT_NOTIFY_SUCCESS | FR_AT_NOTIFY_TIMEOUT);
 
     configASSERT(xATQueue != NULL);
-    if (osMessageQueuePut(xATQueue, &req, 0, 100) != osOK)
-        return false;
+    bool bQueued = (osMessageQueuePut(xATQueue, &req, 0, 100) == osOK);
 
-    uint32_t r = osThreadFlagsWait(FR_AT_NOTIFY_SUCCESS | FR_AT_NOTIFY_TIMEOUT,
-                                   osFlagsWaitAny,
-                                   timeout);
+    bool bDone = false;
+    bool bOk   = false;
+    uint32_t u32Start = osKernelGetTickCount();
+    uint32_t u32Limit = timeout + FR_AT_CALLER_MARGIN_MS;
+    while (bQueued)
+    {
+        uint32_t u32Elapsed = osKernelGetTickCount() - u32Start;
+        if (u32Elapsed >= u32Limit)
+            break;
+        uint32_t r = osThreadFlagsWait(FR_AT_NOTIFY_SUCCESS | FR_AT_NOTIFY_TIMEOUT,
+                                       osFlagsWaitAny,
+                                       u32Limit - u32Elapsed);
+        if (r & osFlagsError)
+            break;                      /* backstop timeout */
 
-    if (r & osFlagsError)
-        return false;
+        (void)osMutexAcquire(xATLock, osWaitForever);
+        if (u32ATDoneSeq == u32Seq)
+        {
+            bDone = true;
+            bOk   = bATDoneOk;
+        }
+        (void)osMutexRelease(xATLock);
+        if (bDone)
+            break;
+        /* A flag from an earlier request: keep waiting for ours. */
+    }
 
-    return (r & FR_AT_NOTIFY_SUCCESS) ? true : false;
+    /* Retire the request whatever ended the wait. A verdict that arrived
+     * between the backstop timeout and here still counts; past this point
+     * the handler will neither send this command nor run its parser, so the
+     * caller's cmd / context can go out of scope. */
+    (void)osMutexAcquire(xATLock, osWaitForever);
+    if (!bDone && (u32ATDoneSeq == u32Seq))
+    {
+        bDone = true;
+        bOk   = bATDoneOk;
+    }
+    if (u32ATLiveSeq == u32Seq)
+        u32ATLiveSeq = 0U;
+    (void)osMutexRelease(xATLock);
+
+    return bDone && bOk;
 }
 
 /* --------------------------------------------------------------------------
@@ -581,26 +665,42 @@ static void FARMRANGER_vATHandlerTask(void *args)
         taskEXIT_CRITICAL();
         osMessageQueueReset(xLineQueue);
 
-        if (req.cmd && strlen(req.cmd) > 0)
+        /* The command text is on the caller's stack: send it only while the
+         * caller is still waiting, and keep the lock until it is out so the
+         * caller cannot leave in the middle. An abandoned request is dropped
+         * without a word to the fr9 or the caller. */
+        (void)osMutexAcquire(xATLock, osWaitForever);
+        bool bLive = (req.seq == u32ATLiveSeq);
+        if (bLive && req.cmd && strlen(req.cmd) > 0)
         {
             FARMRANGER_vTx((const uint8_t *)req.cmd,
                            (uint16_t)strlen(req.cmd), false);
         }
+        (void)osMutexRelease(xATLock);
+        if (!bLive)
+            continue;
 
         uint32_t start     = osKernelGetTickCount();
-        bool     notified  = false;
+        bool     bMatched  = false;
         FrRxLine_t line;
 
-        while ((osKernelGetTickCount() - start) < req.timeout)
+        while (bLive && (osKernelGetTickCount() - start) < req.timeout)
         {
             if (osMessageQueueGet(xLineQueue, &line, NULL, 50U) == osOK)
             {
-                if (req.parser(line.data, req.context))
+                /* The parser writes into the caller's context: only while
+                 * the caller still waits, under the lock. */
+                (void)osMutexAcquire(xATLock, osWaitForever);
+                bLive = (req.seq == u32ATLiveSeq);
+                if (bLive && req.parser(line.data, req.context))
                 {
-                    osThreadFlagsSet(req.caller, FR_AT_NOTIFY_SUCCESS);
-                    notified = true;
-                    break;
+                    bMatched = true;
+                    u32ATDoneSeq = req.seq;
+                    bATDoneOk    = true;
                 }
+                (void)osMutexRelease(xATLock);
+                if (bMatched)
+                    break;
                 /* Non-matching line -- discard and keep waiting. Queue
                  * absorbs the next line (e.g. an early "OK" that arrived
                  * back-to-back with the "Logger ready" we were looking
@@ -608,8 +708,21 @@ static void FARMRANGER_vATHandlerTask(void *args)
             }
         }
 
-        if (!notified)
-            osThreadFlagsSet(req.caller, FR_AT_NOTIFY_TIMEOUT);
+        if (!bMatched)
+        {
+            (void)osMutexAcquire(xATLock, osWaitForever);
+            bLive = (req.seq == u32ATLiveSeq);
+            if (bLive)
+            {
+                u32ATDoneSeq = req.seq;
+                bATDoneOk    = false;
+            }
+            (void)osMutexRelease(xATLock);
+        }
+
+        if (bLive)
+            osThreadFlagsSet(req.caller, bMatched ? FR_AT_NOTIFY_SUCCESS
+                                                  : FR_AT_NOTIFY_TIMEOUT);
     }
 }
 
