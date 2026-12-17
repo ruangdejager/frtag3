@@ -31,9 +31,23 @@
 /* Envelope buffer size */
 #define MOVE_ALG_ENV_BUF_SIZE                   8
 
-/* Accelerometer axis mask limits */
+/* Accelerometer axis mask (movementAlarm.accelerometerAxes): which axes feed
+ * the envelope that is compared with maxLevel. bit0 = X, bit1 = Y, bit2 = Z.
+ *
+ * Y only (2026-12-17), the fr9's default (conf_move.h). frtag2 had changed it
+ * to all three axes, and frtag3 inherited that: the envelope is the SUM of
+ * |sample - DC| over the enabled axes, so with three axes the same movement
+ * reads two to three times higher against maxLevel defaults (25/30) that were
+ * set for one axis. On the bench the secondaries triggered on barely moving
+ * the tag. A slow tilt alone does it - gravity shifts across all three axes
+ * faster than the 32-sample DC average follows - which a single axis mostly
+ * does not see.
+ *
+ * Only the envelope is masked. The DC levels always track all three axes,
+ * because the 5-position wake sequence reads them (MOVE_bCheckPosition); see
+ * MOVE_bUpdateMovementLevel. */
 #define MOVE_SENSOR_AXIS_MIN                    0b00000000
-#define MOVE_SENSOR_AXIS_DEF                    0b00000111   /* all axes active by default */
+#define MOVE_SENSOR_AXIS_DEF                    0b00000010   /* Y only, as the fr9 */
 #define MOVE_SENSOR_AXIS_MAX                    0b00000111
 
 #define MOVE_ALARM_TRACKING_UPDATE_INTERVAL     30

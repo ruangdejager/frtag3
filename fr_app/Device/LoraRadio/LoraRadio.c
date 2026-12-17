@@ -555,14 +555,17 @@ bool LORARADIO_bTxInProgress(void)
  * Radio device id
  *
  * Built from the MCU's 96-bit unique ID. RM0461 lays that ID out as:
- *   w0[31:16] X and w0[15:0] Y position of the die on its wafer, BCD
+ *   w0[31:16] X and w0[15:0] Y position of the die on its wafer. RM0461
+ *             suggests BCD; real parts show plain binary (2026-12-17:
+ *             000D0028 and 001E003D), and the id below only needs each to
+ *             fit in a byte, which the production station checks.
  *   w1[7:0]   wafer number
  *   w1[31:8]  + w2[31:0]   lot number, 7 ASCII characters
  *
  * The id used to be 16 bits: the low byte of X and the low byte of Y.
  * That is a die POSITION, and every wafer has the same set of positions, so
  * two tags cut from the same spot on two different wafers have always shared
- * an id. Being BCD it also has at most 100 x 100 values. This was never going
+ * an id. It also has at most 256 x 256 values. This was never going
  * to be "running out of numbers" - it was collisions from the first batch on.
  *
  * The id is now 32 bits:
@@ -1076,6 +1079,34 @@ static void LORARADIO_vRunBeaconWindow(void)
                 {
                     tRx.length--;
                     bKeep = LORARADIO_bKeepAwakeAfterWindow(&tRx);
+
+                    /* Mark the chip awake BEFORE the CONNECT is queued, not
+                     * after the hand-over below. Queuing it starts the chain
+                     * parser -> FrKernel -> AppTask, and the AppTask's kernel
+                     * wake re-initialises the radio from its own task whenever
+                     * LORARADIO_bIsAsleep() still reads true. With the flag
+                     * cleared only after LORARADIO_DRIVER_vEnterRxMode(), whose
+                     * osDelay(5) lets that whole chain run, the AppTask's
+                     * LORARADIO_vWakeUp() ran its full init + RX on the chip
+                     * while this task was in carrier sense for the session's
+                     * "connected" reply: two tasks driving one radio.
+                     *
+                     * 2026-12-17, 31000001 on 3.1.7: the first reply of a
+                     * beacon-opened session hit a 5 s carrier-sense timeout
+                     * with no radio event at all, and from then on the chip
+                     * sat in RX (status mode 0x05) ignoring SetStandby and
+                     * SetCad - every beacon "Failed to enter standby", both
+                     * campaigns of the next 50 min deaf, until a power cycle.
+                     * A 30-session repro on 3.1.9 showed the overlap itself
+                     * (RX_DONE during carrier sense, right at session open) in
+                     * 3 of 29 opens, harmless those times.
+                     *
+                     * Safe this early: the window still owns the chip until
+                     * bWindowBusy clears, a new window is refused while
+                     * bAsleep is false, and deep sleep waits for the window. */
+                    if (bKeep)
+                        bAsleep = false;
+
                     osMessageQueuePut(xLoRaRxQueue, &tRx, 0, 0);
                 }
                 break;
@@ -1090,9 +1121,9 @@ static void LORARADIO_vRunBeaconWindow(void)
     if (bKeep)
     {
         /* A session is about to own the radio: hand it over awake and in the
-         * normal continuous receive the rest of the firmware expects. */
+         * normal continuous receive the rest of the firmware expects. bAsleep
+         * was already cleared when the CONNECT was queued (see there). */
         LORARADIO_DRIVER_vEnterRxMode(0);
-        bAsleep = false;
     }
     else
     {

@@ -29,6 +29,12 @@
 #define RADIO_CHIP_MODE_CAD         0x07
 
 static void LORARADIO_DRIVER_vRadioOnDioIrq(RadioIrqMasks_t radioIrq);
+static bool LORARADIO_DRIVER_bInStandby(void);
+static bool LORARADIO_DRIVER_bRecoverRadio(void);
+
+/* Hardware resets done by LORARADIO_DRIVER_bRecoverRadio since boot. A
+ * healthy radio never needs one, so each is logged with this running count. */
+static uint16_t u16RadioResetCount = 0U;
 
 /* --------------------------------------------------------------------------
  * LORARADIO_DRIVER_vInit
@@ -124,9 +130,7 @@ bool LORARADIO_DRIVER_bTransmitPayloadEx(uint8_t *payload, uint8_t payload_lengt
         SUBGRF_SetStandby(STDBY_RC);
         osDelay(5);
 
-        tRadioStatus = SUBGRF_GetStatus();
-        u8ChipMode   = tRadioStatus.Fields.ChipMode;
-        if (u8ChipMode != RADIO_CHIP_MODE_STDBY_RC && u8ChipMode != RADIO_CHIP_MODE_STDBY_XOSC)
+        if (!LORARADIO_DRIVER_bInStandby() && !LORARADIO_DRIVER_bRecoverRadio())
         {
             DBG_LOG("LoraRadio_Driver: Failed to enter standby. TX aborted.\r\n");
             return false;
@@ -312,6 +316,15 @@ void LORARADIO_DRIVER_vEnterCAD(void)
 {
     SUBGRF_SetStandby(STDBY_RC);
     osDelay(5);
+
+    /* A radio that ignores SetStandby ignores SetCad too, and every CAD then
+     * times out at 300 ms with no IRQ - the mesh TX path never reaches
+     * bTransmitPayloadEx's own check, so recover here as well. If even the
+     * reset fails, CAD is still started: it times out, is counted, and the
+     * next attempt tries again. */
+    if (!LORARADIO_DRIVER_bInStandby())
+        (void)LORARADIO_DRIVER_bRecoverRadio();
+
     SUBGRF_ClearIrqStatus(IRQ_RADIO_ALL);
 
     SUBGRF_SetCadParams(LORA_CAD_04_SYMBOL, 22, 10, LORA_CAD_ONLY, 0xFF);
@@ -338,6 +351,50 @@ void LORARADIO_DRIVER_vWakeUp(void)
 {
     LORARADIO_DRIVER_vInit();
     LORARADIO_DRIVER_vEnterRxMode(0x00);
+}
+
+/* --------------------------------------------------------------------------
+ * LORARADIO_DRIVER_bInStandby / bRecoverRadio
+ *
+ * A radio that stops obeying commands. 2026-12-17, 31000001 on 3.1.7: after a
+ * LoRa kernel session opened while two tasks were driving the chip (see
+ * LORARADIO_vRunBeaconWindow), the radio sat in RX - GetStatus mode 0x05 -
+ * and ignored SetStandby and SetCad for 50 minutes: every presence beacon
+ * logged "Failed to enter standby", every CAD timed out, two campaigns heard
+ * nothing, and only a power cycle brought it back. GetStatus still answered,
+ * so the SPI was fine; the radio itself was stuck. A full LORARADIO_DRIVER_
+ * vInit did not help either - it runs on every beacon, and it never resets
+ * the radio (see HAL_SUBGHZ_bResetRadio).
+ *
+ * The recovery is the RCC reset of the radio plus the full init, i.e. what a
+ * power cycle does for the radio alone. Called only from the radio task (TX,
+ * CAD), so it adds no new owner of the chip. It leaves the radio in STDBY_RC
+ * with the mesh configuration loaded; callers carry on from there (CAD sets
+ * its own IRQs, TX its own packet params).
+ * -------------------------------------------------------------------------- */
+static bool LORARADIO_DRIVER_bInStandby(void)
+{
+    const uint8_t u8ChipMode = SUBGRF_GetStatus().Fields.ChipMode;
+    return (u8ChipMode == RADIO_CHIP_MODE_STDBY_RC) ||
+           (u8ChipMode == RADIO_CHIP_MODE_STDBY_XOSC);
+}
+
+static bool LORARADIO_DRIVER_bRecoverRadio(void)
+{
+    const uint8_t u8ModeBefore = SUBGRF_GetStatus().Fields.ChipMode;
+
+    if (u16RadioResetCount < UINT16_MAX) u16RadioResetCount++;
+
+    const bool bResetOk = HAL_SUBGHZ_bResetRadio();
+    LORARADIO_DRIVER_vInit();
+    osDelay(5);
+
+    const bool bOk = LORARADIO_DRIVER_bInStandby();
+    DBG_LOG("LoraRadio_Driver: radio ignored standby (mode 0x%02X) - hardware reset #%u: %s%s\r\n",
+            u8ModeBefore, (unsigned)u16RadioResetCount,
+            bOk ? "recovered" : "STILL NOT IN STANDBY",
+            bResetOk ? "" : " (reset flag timeout)");
+    return bOk;
 }
 
 /* --------------------------------------------------------------------------

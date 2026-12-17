@@ -11,7 +11,8 @@
  * and reads them from its own copy. The two files are, however, no longer
  * byte-identical: this copy carries application-only blocks (the
  * install-failure counter, the pending-Prep expiry, the pre-send erase
- * threshold, multi-primary coexistence and the verify quiet window), rewrites
+ * threshold, multi-primary coexistence, the verify quiet window and the
+ * OTA report drain/listen times), rewrites
  * several comments, and describes the AT25EU0041A flash part and the self-test
  * sector, none of which the bootloader reads. Do not try to re-sync the files
  * byte for byte; keep the contract constants equal.
@@ -278,6 +279,33 @@ typedef struct
                                              arrived on the air.            */
 #define OTA_LORA_REPAIR_ROUNDS    3U      /* repair passes per window          */
 #define OTA_LORA_RX_IDLE_MS       20000U  /* secondary: session silence abort  */
+
+/* The OTA "verified" report: how long a secondary waits for it to leave the
+ * radio before resetting into the bootloader, and how long the primary
+ * listens for the reports after its last poll.
+ *
+ * 2026-12-17, 3.1.6 -> 3.1.7 over LoRa to two secondaries: both installed,
+ * both rebooted on 3.1.7, and the primary logged both INCOMPLETE. The
+ * secondary queued its report, waited a fixed 2 s and reset. But the report
+ * rides the jittered mesh TX queue right behind the last poll reply: up to
+ * MESH_TX_JITTER_BUSY_MS (4 s) of jitter each, plus up to 5 s of carrier sense
+ * (LORA_TX_CARRIER_WAIT_MS) - so it was still queued when the chip reset.
+ *
+ * DRAIN_MAX: the secondary now waits until MESHNETWORK_bTxDrained says the
+ * report is out, bounded by this. 12 s covers 4 s jitter + 5 s carrier sense +
+ * airtime with room; the install goes ahead regardless once it is up, the
+ * report is bookkeeping and the image is already committed.
+ *
+ * FINAL_WAIT: the primary's listen after the last window. A report is now
+ * recorded straight into the target table whenever it arrives (it can land
+ * while another target is being polled), and this wait ends early once every
+ * target has reported, so the larger value costs nothing in the good case. It
+ * has to cover the LAST target polled: verify (~1 s) plus the same 4 s jitter
+ * and 5 s carrier sense - the old 10 s was right at that edge.
+ *
+ * Application-only: the bootloader copy of this file does not carry these. */
+#define OTA_LORA_REPORT_DRAIN_MAX_MS   12000U
+#define OTA_LORA_FINAL_REPORT_WAIT_MS  15000U
 
 /* How long a latched-but-unserviced OtaPrep stays valid on a secondary.
  *

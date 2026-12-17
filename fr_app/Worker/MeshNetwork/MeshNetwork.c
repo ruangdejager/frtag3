@@ -190,6 +190,14 @@ typedef struct {
 /* ---- CMSIS-RTOS v2 objects ---- */
 static osMessageQueueId_t xMeshTxQueue         = NULL;
 static osThreadId_t       xMeshTxTaskHandle    = NULL;
+
+/* True while the TX worker may be holding an item it has taken off
+ * xMeshTxQueue but not yet handed to the radio - it sits out the item's TX
+ * jitter (up to MESH_TX_JITTER_BUSY_MS) with the packet in a local, where
+ * neither queue count can see it. Set BEFORE each dequeue attempt, so an item
+ * is always either counted in the queue or covered by this flag. Read by
+ * MESHNETWORK_bTxDrained. */
+static volatile bool      bMeshTxHolding       = false;
 static osThreadId_t       xParserTaskHandle    = NULL;
 static osTimerId_t        xBeaconTimer         = NULL;
 static osTimerId_t        xPrimaryAckTimer     = NULL;
@@ -2391,9 +2399,16 @@ static void MESHNETWORK_vTxTask(void *pvParameters)
         if (u32Flags & MESH_TX_FLAG_ACK)    MESHNETWORK_vBuildAndQueueAck();
 
         /* Drain everything currently queued (including anything the builders
-         * above just enqueued), honouring each item's jitter delay. */
-        while (osMessageQueueGet(xMeshTxQueue, &tItem, NULL, 0) == osOK)
+         * above just enqueued), honouring each item's jitter delay.
+         * bMeshTxHolding goes up before each dequeue and comes down only once
+         * the queue is empty, so the item in hand is never invisible to
+         * MESHNETWORK_bTxDrained (see there). */
+        for (;;)
         {
+            bMeshTxHolding = true;
+            if (osMessageQueueGet(xMeshTxQueue, &tItem, NULL, 0) != osOK)
+                break;
+
             uint32_t now = osKernelGetTickCount();
             if (tItem.u32ReadyTick > now)
                 osDelay(tItem.u32ReadyTick - now);   /* wait out the TX jitter */
@@ -2403,6 +2418,7 @@ static void MESHNETWORK_vTxTask(void *pvParameters)
 #endif
             MESHNETWORK_bTxSendRaw(tItem.u8Buf, tItem.u16Len);
         }
+        bMeshTxHolding = false;
     }
 }
 
@@ -3192,6 +3208,21 @@ void MESHNETWORK_vSetCampaignOpen(bool bOpen)
 bool MESHNETWORK_bTxWorkerReady(void)
 {
     return (xMeshTxTaskHandle != NULL);
+}
+
+/* Everything this node has queued for the air has left the radio: nothing in
+ * the mesh queue, nothing held by the TX worker through its jitter, nothing in
+ * the radio's own queue or in carrier sense. A packet whose sender is about to
+ * reset needs all four - the queue count alone reads empty for the whole
+ * jitter delay, which is how a secondary's OTA "verified" report was lost on
+ * 2026-12-17 (see FOTA_vSecondaryReceive). */
+bool MESHNETWORK_bTxDrained(void)
+{
+    if ((xMeshTxQueue != NULL) && (osMessageQueueGetCount(xMeshTxQueue) != 0U))
+        return false;
+    if (bMeshTxHolding)
+        return false;
+    return LORARADIO_bTxQuiet(0U);
 }
 
 /* Nudge the TX worker so it goes round its loop once and re-evaluates how long

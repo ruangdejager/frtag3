@@ -25,6 +25,36 @@ void HAL_vSUBGHZ_Init(void)
 }
 
 /* --------------------------------------------------------------------------
+ * HAL_SUBGHZ_bResetRadio
+ *
+ * Hardware reset of the sub-GHz radio: assert and release its RCC reset
+ * (RFRST) and bring the SUBGHZ SPI back up, exactly as the very first
+ * HAL_SUBGHZ_Init after power-on does. The caller must re-run the full radio
+ * init (LORARADIO_DRIVER_vInit) afterwards - every radio register is lost.
+ *
+ * Why it exists: HAL_SUBGHZ_Init only releases the radio from reset when the
+ * handle is in STATE_RESET, which is the case once, at boot. Every later
+ * HAL_vSUBGHZ_Init (each radio wake) finds STATE_READY and skips it, and
+ * SUBGRF_Init only sends commands. So a radio that stops obeying commands
+ * could never be recovered short of a power cycle (31000001, 2026-12-17: stuck
+ * in RX ignoring SetStandby for 50 min). HAL_SUBGHZ_DeInit asserts the reset
+ * and leaves the handle in STATE_RESET, so the Init that follows takes the
+ * full power-on path. Neither touches the MCU's own reset flags.
+ *
+ * Returns false if the HAL reported a reset-flag timeout on either side.
+ * -------------------------------------------------------------------------- */
+bool HAL_SUBGHZ_bResetRadio(void)
+{
+    bool bOk = (HAL_SUBGHZ_DeInit(&hsubghz) == HAL_OK);
+
+    hsubghz.Init.BaudratePrescaler = SUBGHZSPI_BAUDRATEPRESCALER_4;
+    if (HAL_SUBGHZ_Init(&hsubghz) != HAL_OK)
+        bOk = false;
+
+    return bOk;
+}
+
+/* --------------------------------------------------------------------------
  * HAL_SUBGHZ_MspInit / HAL_SUBGHZ_MspDeInit
  * Called by HAL_SUBGHZ_Init / HAL_SUBGHZ_DeInit.
  * These override the __weak defaults in stm32wlxx_hal_subghz.c.

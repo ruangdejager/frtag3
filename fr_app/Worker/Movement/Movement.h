@@ -54,8 +54,11 @@ uint8_t     MOVE_u8GetAlarmSettingNow(MoveAlarmSetting_e eSetting);
  *   n           sample number since the stream started
  *   dx,dy,dz    DC level per axis: the 32-sample moving average, i.e. the
  *               gravity/orientation estimate (the shake-sequence detector
- *               reads these), in raw counts / MOVE_ACC_RAW_SCALE_VALUE
+ *               reads these), in raw counts / MOVE_ACC_RAW_SCALE_VALUE.
+ *               Always all three axes, whatever the axis mask.
  *   hp          this sample's high-passed magnitude, |x-dx|+|y-dy|+|z-dz|
+ *               over the axes in movementAlarm.accelerometerAxes (the
+ *               header's axes=; Y only by default, so hp = |y-dy|)
  *   env         envelope level: the 8-sample moving average of hp. This is
  *               the value compared with maxLevel.
  *   win         the max-level window counter after this sample: up one per

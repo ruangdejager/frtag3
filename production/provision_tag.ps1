@@ -44,8 +44,8 @@
 #      import" below).
 #   6. Secondary: puts the tag into production sleep (kernel 'P', persisted, so
 #      the tag stays asleep through resets until its panel or a shake wakes it).
-#      Primary: ends the kernel session ('x') and waits for the board to end
-#      its boot window and sleep. With an Otii, both then measure the SLEEP
+#      Primary: ends the kernel session ('x'). Both then wait for the board to
+#      end its boot window and sleep. With an Otii, both then measure the SLEEP
 #      CURRENT (SleepEnd_* columns). The limit applies to the floor between
 #      wakes, not the average (20 uA secondary, 5 uA primary, -SleepMaxUA
 #      overrides); the average and peak are logged beside it, see
@@ -1293,11 +1293,15 @@ try {
     Log "UID      $uidText"
     Log "Radio id $idText  (legacy 16-bit id $('{0:X4}' -f ($radioId -band 0xFFFF)))"
 
-    # The radio id assumes UID word 0 holds the die X/Y position in BCD
-    # (RM0461). A hex digit above 9 there means the assumption is wrong for
-    # this part, and the radio id is not what the firmware design intended.
-    if (('{0:X8}' -f $uid[0]) -match '[A-F]') {
-        Stop-Run ("UID word 0 ({0:X8}) is not BCD - the radio id layout in LoraRadio.c does not hold for this chip" -f $uid[0])
+    # UID word 0 holds the die's X (bits 31:16) and Y (bits 15:0) position on
+    # its wafer, and the radio id keeps only the low byte of each. That names
+    # one die only while X and Y both fit in a byte, so a nonzero high byte
+    # means the radio id layout in LoraRadio.c does not hold for this chip.
+    # This used to demand BCD digits, as RM0461 suggests; on 2026-12-17 a good
+    # secondary (word 0 = 001E003D) failed that, and the console board
+    # (000D0028) would have too: on these parts X and Y are plain binary.
+    if (($uid[0] -band 0xFF00FF00) -ne 0) {
+        Stop-Run ("UID word 0 ({0:X8}): die X or Y above 255 - the radio id layout in LoraRadio.c does not hold for this chip" -f $uid[0])
     }
 
     $otpCur = $target.Otp.Current
@@ -1521,11 +1525,16 @@ try {
         # note and the current is measured anyway: the limit judges it.
         Send-Line 'x'
         [void](Wait-Line '^bye' 5)
-        if ($script:Otii) {
-            Log 'Waiting for the primary to end its boot window and sleep ...'
-            if (-not (Wait-Line 'boot window over - radio asleep' ($BOOT_WINDOW_S + 10))) {
-                Add-Note "no 'boot window over' line from the primary - sleep current measured regardless"
-            }
+    }
+    # Both roles: the MCU stays awake (~2.2 mA on a secondary) until the boot
+    # window ends, and only then sleeps. Until 2026-12-17 only a primary
+    # waited for this line; 31000003 then failed at 2199 uA because the
+    # operator unplugged and pressed a key 10 s after 'P' while the tag stayed
+    # awake ~15 s, and dropped to 19 uA only in the last 0.3 s of the window.
+    if ($script:Otii) {
+        Log "Waiting for the $Role to end its boot window and sleep ..."
+        if (-not (Wait-Line 'boot window over - radio asleep' ($BOOT_WINDOW_S + 10))) {
+            Add-Note "no 'boot window over' line from the $Role - sleep current measured regardless"
         }
     }
     if ($script:Otii) {

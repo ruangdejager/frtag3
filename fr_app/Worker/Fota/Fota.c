@@ -1435,6 +1435,19 @@ void FOTA_vOnLoraPacket(const uint8_t *pu8Buf, uint16_t u16Len)
             u32ReportFrom  = FOTA_u32GetU32(&pu8Buf[5]);
             u8ReportStatus = pu8Buf[9];
             memcpy(au8ReportBitmap, &pu8Buf[10], OTA_WINDOW_BITMAP_LEN);
+
+            /* A final verdict (verified / failed) goes straight into the
+             * target table as well. The one-slot mailbox only works for the
+             * target being polled: a verdict that lands while another target
+             * is polled is wiped by that poll's mailbox reset or overwritten
+             * by its reply, and the sender never repeats it - it has reset
+             * into the bootloader by then. */
+            if ((u8ReportStatus == OTA_RPT_VALID) || (u8ReportStatus == OTA_RPT_ERROR))
+            {
+                for (uint8_t t = 0U; t < u8TargetCount; t++)
+                    if (atTargets[t].u32DeviceId == u32ReportFrom)
+                        atTargets[t].u8Status = u8ReportStatus;
+            }
             bReportMail = true;
             break;
         }
@@ -1921,17 +1934,33 @@ void FOTA_vDistribute(void)
         }
     }
 
-    /* Finalize: give targets time to XOR-verify + report. */
+    /* Finalize: give targets time to XOR-verify + report. Verdicts are
+     * recorded by the parser as they arrive (see MeshPktType_OtaReport); the
+     * wait ends as soon as every target has one. See
+     * OTA_LORA_FINAL_REPORT_WAIT_MS for the length. */
     uint32_t u32WaitStart = osKernelGetTickCount();
-    while ((osKernelGetTickCount() - u32WaitStart) < 10000U)
+    while ((osKernelGetTickCount() - u32WaitStart) < OTA_LORA_FINAL_REPORT_WAIT_MS)
     {
         if (bReportMail)
         {
+            /* A late poll reply (window status) must not overwrite a verdict
+             * already recorded for that target. */
             for (uint8_t t = 0U; t < u8TargetCount; t++)
-                if (atTargets[t].u32DeviceId == u32ReportFrom)
+                if ((atTargets[t].u32DeviceId == u32ReportFrom) &&
+                    (atTargets[t].u8Status != OTA_RPT_VALID) &&
+                    (atTargets[t].u8Status != OTA_RPT_ERROR))
                     atTargets[t].u8Status = u8ReportStatus;
             bReportMail = false;
         }
+
+        bool bAllReported = true;
+        for (uint8_t t = 0U; t < u8TargetCount; t++)
+            if ((atTargets[t].u8Status != OTA_RPT_VALID) &&
+                (atTargets[t].u8Status != OTA_RPT_ERROR))
+                bAllReported = false;
+        if (bAllReported)
+            break;
+
         osDelay(100);
     }
 
@@ -2313,7 +2342,39 @@ void FOTA_vSecondaryReceive(void)
     DBG_LOG("Fota: image v%lu received + verified OK\r\n",
             (unsigned long)tPrep.u32Version);
     (void)MESHNETWORK_bSendOtaResponse(au8Rpt, sizeof(au8Rpt));
-    osDelay(2000);   /* let the (jittered) report leave the radio */
+
+    /* Wait for the report to actually go out before the reset takes the radio
+     * with it. A fixed 2 s used to stand here and lost the report every time:
+     * it queues behind the last poll reply, each with up to 4 s of TX jitter
+     * plus carrier sense (OTA_LORA_REPORT_DRAIN_MAX_MS has the field case).
+     * Drained twice, 100 ms apart, so a packet caught between the radio
+     * queue and its in-flight flag cannot pass for a finished one. Bounded:
+     * past the limit the install goes ahead - the image is committed, the
+     * report only keeps the primary's books. */
+    {
+        uint32_t u32DrainStart = osKernelGetTickCount();
+        bool     bDrained      = false;
+        while ((osKernelGetTickCount() - u32DrainStart) < OTA_LORA_REPORT_DRAIN_MAX_MS)
+        {
+            if (MESHNETWORK_bTxDrained())
+            {
+                osDelay(100);
+                if (MESHNETWORK_bTxDrained())
+                {
+                    bDrained = true;
+                    break;
+                }
+            }
+            osDelay(50);
+        }
+        if (bDrained)
+            DBG_LOG("Fota: report sent (%lu ms)\r\n",
+                    (unsigned long)(osKernelGetTickCount() - u32DrainStart));
+        else
+            DBG_LOG("Fota: report still queued after %u ms - installing anyway\r\n",
+                    (unsigned)OTA_LORA_REPORT_DRAIN_MAX_MS);
+        osDelay(200);   /* let the log line reach the flash before the reset */
+    }
 
     bRxSessionActive = false;
     FLASH_vInhibitDeepPowerDown(false);

@@ -50,6 +50,9 @@
  *   - The fr9's no-activity alarm (minLevel / minWindow) is not ported. The
  *     tag's own MOVING/STILL state (MOVE_vUpdateState) already plays that role
  *     in the beacon.
+ *   - The axis mask (movementAlarm.accelerometerAxes, Y only by default as on
+ *     the fr9) applies to the envelope only; the DC levels track all three
+ *     axes for the wake sequence. The envelope is identical to move.c's.
  *
  * Kept as in move.c even though it looks wrong: the NIGHT holdSecond read
  * takes middayZoneLevels.holdSecond. The fr9 has done that for years, and it
@@ -670,12 +673,19 @@ static bool MOVE_bUpdateMovementLevel(uint8_t *pu8Level)
         AccMoveDev.i16.i16OutZ = min(AccMoveDev.i16.i16OutZ,  127);
         AccMoveDev.i16.i16OutZ = max(AccMoveDev.i16.i16OutZ, -128);
 
-        u8 = SETTINGS_u8GetByte(movementAlarm.accelerometerAxes);
-        MoveAlg.X.ai8DcBuf[MoveAlg.X.u8DcBufIdx++] = ((u8 & 0x01) ? (int8_t)AccMoveDev.i16.i16OutX : 0);
+        /* DC buffers track every axis, whatever the axis mask says. move.c
+         * writes 0 into a disabled axis's DC buffer instead; here the DC
+         * levels are also the orientation the 5-position wake sequence reads
+         * (MOVE_bCheckPosition needs X, Y and Z), and with the fr9's Y-only
+         * default a zeroed X and Z would make that sequence impossible. The
+         * mask is applied in the envelope below, where a disabled axis adds
+         * 0 - exactly what move.c's 0 - 0 gives - so the level compared with
+         * maxLevel is the fr9's, sample for sample. */
+        MoveAlg.X.ai8DcBuf[MoveAlg.X.u8DcBufIdx++] = (int8_t)AccMoveDev.i16.i16OutX;
         MoveAlg.X.u8DcBufIdx %= MOVE_ALG_DC_BUF_SIZE;
-        MoveAlg.Y.ai8DcBuf[MoveAlg.Y.u8DcBufIdx++] = ((u8 & 0x02) ? (int8_t)AccMoveDev.i16.i16OutY : 0);
+        MoveAlg.Y.ai8DcBuf[MoveAlg.Y.u8DcBufIdx++] = (int8_t)AccMoveDev.i16.i16OutY;
         MoveAlg.Y.u8DcBufIdx %= MOVE_ALG_DC_BUF_SIZE;
-        MoveAlg.Z.ai8DcBuf[MoveAlg.Z.u8DcBufIdx++] = ((u8 & 0x04) ? (int8_t)AccMoveDev.i16.i16OutZ : 0);
+        MoveAlg.Z.ai8DcBuf[MoveAlg.Z.u8DcBufIdx++] = (int8_t)AccMoveDev.i16.i16OutZ;
         MoveAlg.Z.u8DcBufIdx %= MOVE_ALG_DC_BUF_SIZE;
 
         i16Sum = 0;
@@ -694,9 +704,9 @@ static bool MOVE_bUpdateMovementLevel(uint8_t *pu8Level)
         MoveAlg.Z.i8DcLevel = (i16Sum / MOVE_ALG_DC_BUF_SIZE);
 
         u8 = SETTINGS_u8GetByte(movementAlarm.accelerometerAxes);
-        MoveAlg.au8EnvBuf[MoveAlg.u8EnvBufIdx]  = (uint8_t)abs((int8_t)((u8 & 0x01) ? (int8_t)AccMoveDev.i16.i16OutX : 0) - MoveAlg.X.i8DcLevel);
-        MoveAlg.au8EnvBuf[MoveAlg.u8EnvBufIdx] += (uint8_t)abs((int8_t)((u8 & 0x02) ? (int8_t)AccMoveDev.i16.i16OutY : 0) - MoveAlg.Y.i8DcLevel);
-        MoveAlg.au8EnvBuf[MoveAlg.u8EnvBufIdx] += (uint8_t)abs((int8_t)((u8 & 0x04) ? (int8_t)AccMoveDev.i16.i16OutZ : 0) - MoveAlg.Z.i8DcLevel);
+        MoveAlg.au8EnvBuf[MoveAlg.u8EnvBufIdx]  = (u8 & 0x01) ? (uint8_t)abs((int8_t)AccMoveDev.i16.i16OutX - MoveAlg.X.i8DcLevel) : 0U;
+        MoveAlg.au8EnvBuf[MoveAlg.u8EnvBufIdx] += (u8 & 0x02) ? (uint8_t)abs((int8_t)AccMoveDev.i16.i16OutY - MoveAlg.Y.i8DcLevel) : 0U;
+        MoveAlg.au8EnvBuf[MoveAlg.u8EnvBufIdx] += (u8 & 0x04) ? (uint8_t)abs((int8_t)AccMoveDev.i16.i16OutZ - MoveAlg.Z.i8DcLevel) : 0U;
         MoveAlg.u8EnvBufIdx = (MoveAlg.u8EnvBufIdx + 1) % MOVE_ALG_ENV_BUF_SIZE;
 
         i16Sum = 0;

@@ -982,6 +982,11 @@ void MESHNETWORK_vOnPresence(const uint8_t *buf, uint8_t len, int16_t i16Rssi);
  * OtaUpdate packet handlers to answer the primary without a new TX path. */
 bool MESHNETWORK_bSendOtaResponse(const uint8_t *buf, uint16_t len);
 
+/* True once everything queued for the air has actually been transmitted (mesh
+ * queue, the item the TX worker holds through its jitter, the radio queue and
+ * carrier sense). For a caller that must not reset over a queued packet. */
+bool MESHNETWORK_bTxDrained(void);
+
 uint32_t MESHNETWORK_u32GetLastBeaconHeardTick(void);
 uint32_t MESHNETWORK_u32GetLastDiscoveryPktTick(void);  /* any DReq/DBeacon/DAck/TimeSync */
 
