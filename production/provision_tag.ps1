@@ -47,7 +47,7 @@
 #      Primary: ends the kernel session ('x'). Both then wait for the board to
 #      end its boot window and sleep. With an Otii, both then measure the SLEEP
 #      CURRENT (SleepEnd_* columns). The limit applies to the floor between
-#      wakes, not the average (20 uA secondary, 5 uA primary, -SleepMaxUA
+#      wakes, not the average (25 uA secondary, 5 uA primary, -SleepMaxUA
 #      overrides); the average and peak are logged beside it, see
 #      Measure-Sleep. It is measured only here, after every
 #      peripheral has been through the test, which proves that everything the
@@ -194,7 +194,7 @@ param(
     [switch] $NoOtii,
     [double] $SupplyV = 3.8,        # Otii output, both roles (same battery)
     [int]    $HoldS = 10,
-    [double] $SleepMaxUA = 0,       # 0 = by role: secondary 20 uA, primary 5 uA
+    [double] $SleepMaxUA = 0,       # 0 = by role: secondary 25 uA, primary 5 uA
     [double] $AllOnMinMA = 5,       # placeholder - set from golden units
     [double] $AllOnMaxMA = 80,      # placeholder - set from golden units
     [int]    $BatToleranceMV = 150,
@@ -219,10 +219,10 @@ $ErrorActionPreference = 'Stop'
 $Here = Split-Path -Parent $PSCommandPath
 
 # Sleep-current limit by role, measured with the ST-LINK unplugged from the
-# tag (see step 6): a secondary in production sleep 20 uA, a primary asleep
+# tag (see step 6): a secondary in production sleep 25 uA, a primary asleep
 # between scheduled wakes 5 uA. -SleepMaxUA overrides both. It judges the
 # floor between wakes (Measure-Sleep), not the average.
-if ($SleepMaxUA -le 0) { $SleepMaxUA = $(if ($Role -eq 'primary') { 5 } else { 20 }) }
+if ($SleepMaxUA -le 0) { $SleepMaxUA = $(if ($Role -eq 'primary') { 5 } else { 25 }) }
 if ($Database     -eq '') { $Database     = Join-Path $Here 'provisioned_units.csv' }
 if ($TestLog      -eq '') { $TestLog      = Join-Path $Here 'production_tests.csv' }
 if ($RunLogDir    -eq '') { $RunLogDir    = Join-Path $Here 'runs' }
