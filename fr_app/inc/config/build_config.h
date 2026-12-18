@@ -156,11 +156,15 @@
  * radio, SysTick, other). The heartbeat logs the per-minute deltas with
  * DBG_LOG, so they reach the ext-flash log of a sleeping tag (dump with
  * kernel 'a'). Added 2026-12-14: an idle primary flashed its sleep LED every
- * 5 s instead of 10 s, i.e. about two STOP2 entries per heartbeat.
+ * 5 s instead of 10 s, i.e. about two STOP2 entries per heartbeat. The 3.1.5
+ * counts disproved that (one entry per heartbeat, 6-7 pulses a minute), so
+ * since 3.1.11 it also counts the light-path heartbeat flashes, with what kept
+ * the MCU out of STOP2 each time, and how long a fallback pulse stays lit.
  *
- * Off in every release image. Consumed by Hal/src/hal_system.c and
+ * Off in every production image. On in the 3.1.11 staging image for the fr9
+ * primary's 5 s red flash. Consumed by Hal/src/hal_system.c and
  * Platform/src/platform.c. */
-// #define ENABLE_STOP2_WAKE_STATS
+#define ENABLE_STOP2_WAKE_STATS
 
 /* --------------------------------------------------------------------------
  * External flash bring-up and diagnostics

@@ -92,6 +92,31 @@ static volatile uint32_t u32WakeOtherIspr[3];   /* OR of unexpected ISPR bits */
 static volatile uint32_t u32SleepPulsesLit = 0U;
 static volatile uint32_t u32RtcTicksSeen   = 0U;
 
+/* The other red-LED path. The 3.1.5 counts above, from the fr9 primary
+ * (2026-12-15), held at 6-7 fallback pulses a minute while the user saw an even
+ * red flash every 5 s - so something else lights it. The light (WFI) path
+ * lights the indicator for LIGHT_PULSE_ON_MS after each heartbeat whenever the
+ * idle hook cannot go deep. Each off->on edge there is counted, with what kept
+ * it out of STOP2 at that moment: a sleep lock (and the highest count seen),
+ * debug UART TX still draining, or init not ready - more than one can hold.
+ * Battery-measurement lighting (a secondary) is not counted.
+ *
+ * And how long a fallback pulse actually stays lit: it is on only from its
+ * wake to the next STOP2 entry, possibly well under a millisecond and so close
+ * to invisible. Timed off the RTC (HAL_RTC_u32GetMsOfDay, 1/256 s steps), so
+ * a sum of 0 ms means every pulse ended inside one ~4 ms RTC step. */
+static volatile uint32_t u32LightFlashes   = 0U;
+static volatile uint32_t u32LightByLock    = 0U;
+static volatile uint32_t u32LightByUart    = 0U;
+static volatile uint32_t u32LightByInit    = 0U;
+static volatile uint32_t u32LightLockMax   = 0U;
+static bool              bLightLit         = false;
+
+static bool              bPulseLit         = false;
+static uint32_t          u32PulseLitMs     = 0U;
+static volatile uint32_t u32PulseOnSumMs   = 0U;
+static volatile uint32_t u32PulseOnMaxMs   = 0U;
+
 static void HAL_SYSTEM_vTallyWake(void)
 {
     const uint32_t u32Kind = (PWR->EXTSCR & PWR_EXTSCR_C1STOP2F) ? 0U : 1U;
@@ -171,6 +196,23 @@ void HAL_SYSTEM_vReportWakeStats(void)
         u32LastPulses     = u32P;
         u32LastRtc        = u32R;
         u32LastEntriesSum = au32WakeEntries[0] + au32WakeEntries[1];
+    }
+
+    /* The light-path flashes and the fallback pulse's lit time, as deltas
+     * since the previous report (lockMax and pulseMaxMs are per report). An
+     * even 5 s red flash with pulses=6 above would show here as light=6 or so. */
+    {
+        static uint32_t u32LastL = 0U, u32LastLk = 0U, u32LastU = 0U, u32LastI = 0U, u32LastSum = 0U;
+        const uint32_t u32L = u32LightFlashes, u32Lk = u32LightByLock, u32U = u32LightByUart;
+        const uint32_t u32I = u32LightByInit,  u32Sum = u32PulseOnSumMs;
+        DBG_LOG("WAKESTAT light flashes=%lu lock=%lu uart=%lu init=%lu lockMax=%lu pulseOnMs=%lu pulseMaxMs=%lu\r\n",
+                (unsigned long)(u32L - u32LastL), (unsigned long)(u32Lk - u32LastLk),
+                (unsigned long)(u32U - u32LastU), (unsigned long)(u32I - u32LastI),
+                (unsigned long)u32LightLockMax, (unsigned long)(u32Sum - u32LastSum),
+                (unsigned long)u32PulseOnMaxMs);
+        u32LastL = u32L; u32LastLk = u32Lk; u32LastU = u32U; u32LastI = u32I; u32LastSum = u32Sum;
+        u32LightLockMax = 0U;
+        u32PulseOnMaxMs = 0U;
     }
 }
 #endif /* ENABLE_STOP2_WAKE_STATS */
@@ -375,6 +417,21 @@ void HAL_SYSTEM_vEnterStop2(void)
      * immediately after it was set). */
     HAL_SYSTEM_vSleepLedOff();
 
+#ifdef ENABLE_STOP2_WAKE_STATS
+    /* The fallback pulse, if one was lit, ends here: book its lit time. A
+     * light-path flash still lit also ends here. */
+    if (bPulseLit)
+    {
+        const uint32_t u32Now = HAL_RTC_u32GetMsOfDay();
+        const uint32_t u32On  = (u32Now >= u32PulseLitMs) ? (u32Now - u32PulseLitMs)
+                                                          : (MS_PER_DAY - u32PulseLitMs + u32Now);
+        u32PulseOnSumMs += u32On;
+        if (u32On > u32PulseOnMaxMs) u32PulseOnMaxMs = u32On;
+        bPulseLit = false;
+    }
+    bLightLit = false;
+#endif
+
     /* Pin parking, in this order and while the GPIO port clocks are still on:
      * HAL_SPI_vOnSleep() parks each SPI bus that has been started (SCK, then
      * MOSI, driven low; MISO analog) and flags it parked, then
@@ -453,6 +510,8 @@ void HAL_SYSTEM_vEnterStop2(void)
         HAL_SYSTEM_vSleepLedOn();
 #ifdef ENABLE_STOP2_WAKE_STATS
         u32SleepPulsesLit++;
+        bPulseLit     = true;
+        u32PulseLitMs = HAL_RTC_u32GetMsOfDay();   /* shadows resynced above */
 #endif
     }
 }
@@ -599,6 +658,24 @@ void vPortSuppressTicksAndSleep(TickType_t xExpectedIdleTime)
             HAL_SYSTEM_vSleepLedOn();
         else
             HAL_SYSTEM_vSleepLedOff();
+
+#ifdef ENABLE_STOP2_WAKE_STATS
+        /* Count each off->on edge of the heartbeat flash and why the hook is
+         * on this path (see u32LightFlashes). Not the battery-measurement
+         * lighting, which a primary never does. */
+        if (bOn && !bLightLit && !(bMeasureActive && (gSleepLockCount <= 1U)))
+        {
+            u32LightFlashes++;
+            if (gSleepLockCount != 0U)
+            {
+                u32LightByLock++;
+                if (gSleepLockCount > u32LightLockMax) u32LightLockMax = gSleepLockCount;
+            }
+            if (HAL_SYSTEM_bDebugUartTxBusy()) u32LightByUart++;
+            if (!INIT_bIsSleepReady())         u32LightByInit++;
+        }
+        bLightLit = bOn;
+#endif
 
         __asm volatile("dsb" ::: "memory");
         __asm volatile("wfi");
