@@ -1,8 +1,11 @@
 # print_label.ps1
 #
-# Prints the frtag3 unit label on the Brother PT-P750W: the Farmranger logo, a
-# QR code and the serial number in plain text, from the P-touch Editor layout
-# frtag3_label.lbx beside this script.
+# Prints the frtag3 unit label on the Brother PT-P750W from a P-touch Editor
+# layout beside this script. -Role picks the layout:
+#   secondary (default)  frtag3_label.lbx - the Farmranger logo, a QR code and
+#                        the serial number in plain text, for the collar tag.
+#   primary              Label_Prim.lbx - the serial number in plain text only,
+#                        for the daughter board that plugs into the fr9.
 #
 # provision_tag.ps1 calls this for every unit that passes, and writes a
 # print_label.cmd into each unit's folder that calls it again for a reprint.
@@ -10,16 +13,27 @@
 #   .\print_label.ps1 31000001
 #   .\print_label.ps1 31000001 -Copies 2
 #   .\print_label.ps1 31000001 -NoPrint -PreviewFile .\label.bmp   (no tape used)
+#   .\print_label.ps1 31F00001 -Role primary
+#   .\print_label.ps1 31000001 -Layout primary   (a tag with the primary's label)
+#
+# -Layout picks the layout on its own when it should differ from the role's,
+# e.g. the text-only primary label on a secondary. -Role still decides which
+# serials are accepted.
+#
+# The serial must belong to the role (class digit F for a primary, any other
+# for a secondary, see fr_app/settings/Identity.c), so a primary's serial can
+# never come out on a tag's label or the other way round.
 #
 # What goes on the label
 #   The QR code and the text are filled from the same string, so they cannot
 #   disagree: <Prefix><serial>, e.g. T31000001. The QR code carries a CR LF
 #   after it, as the original layout had (P-touch "\D\A"), so a keyboard-wedge
 #   scanner presses Enter after reading a label into a form or spreadsheet.
-#   After filling, the script reads both objects back from the layout and
-#   refuses to print if they differ.
+#   After filling, the script reads the objects back from the layout and
+#   refuses to print if they differ from what was written. The primary label
+#   has no QR code, only the text.
 #
-# The layout
+# The layouts
 #   frtag3_label.lbx is the "Sheet 4" layout from the Tagskaap LayoutV3.lbx
 #   (P-touch Editor 6.13), cut down to that one sheet, with its two variable
 #   objects named "QR" and "Serial" (Properties > Object name in P-touch
@@ -27,6 +41,14 @@
 #   the fields. The sample data saved in the layout is overwritten on every
 #   print. The printer saved in the layout (the Wi-Fi queue "Brother PT-P750W")
 #   is used unless -Printer names another queue, e.g. "Brother PT-P750W USB".
+#
+#   Label_Prim.lbx is the whole multi-sheet Tagskaap layout as saved from
+#   P-touch Editor, with "Sheet 2" (the serial as text, object "Text3") as the
+#   active sheet. b-PAC opens and prints only the active sheet, so the file
+#   must be saved with Sheet 2 selected; the other sheets are ignored. The
+#   script finds Text3 only on that sheet, so a file saved on another sheet
+#   fails with "no object named 'Text3'" instead of printing the wrong label.
+#   Renaming that object in P-touch Editor means changing $Layouts below.
 #
 # Requirements
 #   Brother b-PAC Client Component (the COM interface P-touch layouts are
@@ -48,7 +70,11 @@ param(
     [ValidateRange(1, 20)]
     [int]    $Copies = 1,
     [string] $Printer = '',         # Windows printer queue; empty = the one saved in the layout
-    [string] $Template = '',        # empty = frtag3_label.lbx beside this script
+    [ValidateSet('secondary', 'primary')]
+    [string] $Role = 'secondary',   # which serials are accepted; picks the layout unless -Layout does
+    [ValidateSet('', 'secondary', 'primary')]
+    [string] $Layout = '',          # empty = the role's layout, see "The layouts"
+    [string] $Template = '',        # empty = the role's layout beside this script
     [string] $Prefix = 'T',         # printed in front of the serial, in the text and the QR code
     [string] $PreviewFile = '',     # also export the filled label as a .bmp here
     [switch] $NoPrint,              # export only (needs -PreviewFile)
@@ -64,8 +90,15 @@ $BPO_DEFAULT  = 0      # PrintOptionConstants.bpoDefault: cut and quality as set
 $BEXP_BMP     = 4      # ExportType.bexpBmp
 $EXPORT_DPI   = 180    # PT-P750W head resolution
 $QR_SUFFIX    = "`r`n" # see "What goes on the label"
-$OBJ_QR       = 'QR'
-$OBJ_TEXT     = 'Serial'
+
+# Per role: the layout file and its variable objects. Qr '' = no QR code.
+$Layouts = @{
+    'secondary' = @{ File = 'frtag3_label.lbx'; Qr = 'QR'; Text = 'Serial' }
+    'primary'   = @{ File = 'Label_Prim.lbx';   Qr = '';   Text = 'Text3'  }
+}
+if ($Layout -eq '') { $Layout = $Role }
+$OBJ_QR   = $Layouts[$Layout].Qr
+$OBJ_TEXT = $Layouts[$Layout].Text
 
 function Fail([string] $msg) {
     Write-Host "label: $msg" -ForegroundColor Red
@@ -78,6 +111,9 @@ $t = $Serial.Trim()
 if ($Prefix -ne '' -and $t.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { $t = $t.Substring($Prefix.Length) }
 if ($t -match '^0[xX]') { $t = $t.Substring(2) }
 if ($t -notmatch '^[0-9A-Fa-f]{8}$') { Fail "'$Serial' is not a serial number (8 hex digits, e.g. 31000001)" }
+# Class digit (0xVRCNNNNN): F is a primary, anything else a secondary.
+$isPrimarySerial = ($t.Substring(2, 1) -eq 'F' -or $t.Substring(2, 1) -eq 'f')
+if ($isPrimarySerial -ne ($Role -eq 'primary')) { Fail "serial $t is not a $Role serial (class F is a primary, any other class a secondary) - wrong -Role?" }
 $labelText = $Prefix + $t.ToUpper()
 $qrText    = $labelText + $QR_SUFFIX
 
@@ -86,7 +122,7 @@ if ($NoPrint -and $PreviewFile -eq '') { Fail '-NoPrint without -PreviewFile doe
 # $PSScriptRoot empty in the defaults of a [CmdletBinding()] script started
 # with powershell.exe -File, which is how print_label.cmd and
 # provision_tag.ps1 start this one.
-if ($Template -eq '') { $Template = Join-Path (Split-Path -Parent $PSCommandPath) 'frtag3_label.lbx' }
+if ($Template -eq '') { $Template = Join-Path (Split-Path -Parent $PSCommandPath) $Layouts[$Layout].File }
 if (-not (Test-Path $Template)) { Fail "layout $Template not found" }
 $Template = (Resolve-Path $Template).Path
 if ($PreviewFile -ne '') { $PreviewFile = [IO.Path]::GetFullPath($PreviewFile) }
@@ -135,16 +171,20 @@ $ok = $false
 try {
     if (-not (Invoke-Com $doc 'Open' @($Template))) { Fail "b-PAC could not open $Template (error $(Get-BpacError))" }
 
-    $qr  = Invoke-Com $doc 'GetObject' @($OBJ_QR)
     $txt = Invoke-Com $doc 'GetObject' @($OBJ_TEXT)
-    if ($null -eq $qr -or $null -eq $txt) {
-        Fail ("layout has no object named '{0}' or '{1}' - name the QR code and the serial text that way in P-touch Editor (Properties > Object name)" -f $OBJ_QR, $OBJ_TEXT)
+    if ($null -eq $txt) {
+        Fail ("layout has no object named '{0}' on its active sheet - name the serial text that way in P-touch Editor (Properties > Object name), and save the file on the label's sheet" -f $OBJ_TEXT)
     }
-    Set-Com $qr  'Text' $qrText
+    $qr = $null
+    if ($OBJ_QR -ne '') {
+        $qr = Invoke-Com $doc 'GetObject' @($OBJ_QR)
+        if ($null -eq $qr) { Fail ("layout has no object named '{0}' - name the QR code that way in P-touch Editor (Properties > Object name)" -f $OBJ_QR) }
+        Set-Com $qr 'Text' $qrText
+    }
     Set-Com $txt 'Text' $labelText
 
-    # Read back: the whole point of the label is that these two agree.
-    $qrBack  = ([string](Get-Com $qr 'Text')).TrimEnd("`r", "`n")
+    # Read back: the whole point of the label is that these agree.
+    $qrBack  = $(if ($qr) { ([string](Get-Com $qr 'Text')).TrimEnd("`r", "`n") } else { $labelText })
     $txtBack = [string](Get-Com $txt 'Text')
     if ($qrBack -ne $labelText -or $txtBack -ne $labelText) {
         Fail "layout did not take the data (QR '$qrBack', text '$txtBack', wanted '$labelText')"

@@ -59,9 +59,8 @@
 #      what the firmware said. After that reset a secondary runs its boot GPS
 #      fix again and then goes back to production sleep by itself (it is not
 #      in service); with an Otii the board is switched off long before that.
-#   7b. A secondary that passed everything gets its label printed on the
-#      Brother PT-P750W (print_label.ps1, see "Labels" below). Primaries get
-#      no label.
+#   7b. A unit that passed everything gets its label printed on the
+#      Brother PT-P750W (print_label.ps1, see "Labels" below).
 #   8. Switches the Otii off, appends one row to the production test log and
 #      updates the unit's own folder (see "Unit folders" below).
 #
@@ -70,13 +69,15 @@
 # A full transcript of each run, UART traffic included, goes to -RunLogDir.
 #
 # Labels
-#   print_label.ps1 fills the P-touch Editor layout frtag3_label.lbx (logo, QR
-#   code, serial in text; the QR code and the text come from one string, so
-#   they always match) and prints it through Brother b-PAC. Labels are for
-#   secondaries (the collar tag) only: a primary is built into the fr9 and is
-#   not labelled, so a primary run prints nothing and its folder gets no
-#   print_label.cmd. Only a unit that
-#   passed, with its serial verified in OTP, gets one. A label that does not
+#   print_label.ps1 fills a P-touch Editor layout and prints it through
+#   Brother b-PAC; the station passes it -Role, which picks the layout. A
+#   secondary (the collar tag) gets frtag3_label.lbx (logo, QR code, serial in
+#   text; the QR code and the text come from one string, so they always
+#   match), a primary gets Label_Prim.lbx (the serial in text only). Only a
+#   unit that passed, with its serial verified in OTP, gets one.
+#   -LabelLayout primary|secondary prints the other role's layout instead,
+#   e.g. the text-only primary label on a secondary
+#   (provision_secondary_primlabel.cmd); the reprint command keeps it. A label that does not
 #   print - no b-PAC, printer off, tape out - is a note, not a failure: the
 #   unit itself is good, and its folder holds print_label.cmd to print the
 #   label again. -NoLabel skips printing, -LabelPrinter picks another queue
@@ -183,7 +184,9 @@ param(
     [string] $UnitDir   = '',     # default units\ beside this script
 
     [switch] $NoLabel,
-    [string] $LabelPrinter = '',    # printer queue; empty = the one saved in frtag3_label.lbx
+    [string] $LabelPrinter = '',    # printer queue; empty = the one saved in the role's layout
+    [ValidateSet('', 'secondary', 'primary')]
+    [string] $LabelLayout = '',     # label layout; empty = the role's (print_label.ps1 -Layout)
     [ValidateRange(1, 20)]
     [int]    $LabelCopies = 1,
 
@@ -1108,8 +1111,9 @@ function Invoke-LabelPrint([string] $sn) {
         return
     }
     $cliArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Here 'print_label.ps1'),
-                 $sn, '-Copies', $LabelCopies.ToString(), '-PreviewFile', (Join-Path $dir 'label.bmp'))
+                 $sn, '-Role', $Role, '-Copies', $LabelCopies.ToString(), '-PreviewFile', (Join-Path $dir 'label.bmp'))
     if ($LabelPrinter -ne '') { $cliArgs += @('-Printer', $LabelPrinter) }
+    if ($LabelLayout -ne '')  { $cliArgs += @('-Layout', $LabelLayout) }
     Log "Printing label for $sn ..."
     $code = 1
     $out  = ''
@@ -1207,7 +1211,7 @@ function Write-UnitFolder {
         'In database'  = $(if ($unit) { 'since ' + (Get-Col $unit 'Timestamp') } else { 'no' })
         'Latest run'   = ('{0} {1}' -f $R.Result, $R.Timestamp)
         'Firmware'     = $(if ($R.Contains('Fw')) { 'fw ' + $R.Fw + ' bl ' + $R.Bl } else { '' })
-        'Label'        = $(if ($Role -eq 'primary') { 'none - primaries are not labelled' } elseif ($script:ChipSerial) { 'print_label.cmd reprints it (optional argument: copies)' } else { 'none until the unit has a serial' })
+        'Label'        = $(if ($script:ChipSerial) { 'print_label.cmd reprints it (optional argument: copies)' } else { 'none until the unit has a serial' })
     }
     foreach ($k in $id.Keys) { if ([string]$id[$k] -ne '') { $inf.Add(('{0,-14} {1}' -f $k, $id[$k])) } }
     $inf.Add('')
@@ -1224,9 +1228,8 @@ function Write-UnitFolder {
 
     # print_label.cmd: double-click to reprint. Absolute path to this station's
     # print_label.ps1, with the repo-relative one as a fallback for a units
-    # folder that was copied along with the repo. Secondaries only - primaries
-    # are not labelled.
-    if ($script:ChipSerial -and $Role -eq 'secondary') {
+    # folder that was copied along with the repo. The role picks the layout.
+    if ($script:ChipSerial) {
         Set-Content -Path (Join-Path $dir 'print_label.cmd') -Encoding ASCII -Value @(
             '@echo off',
             "rem Reprints the label of frtag3 unit $($script:ChipSerial). Written by provision_tag.ps1.",
@@ -1236,7 +1239,8 @@ function Write-UnitFolder {
             'if "%COPIES%"=="" set "COPIES=1"',
             ('set "SCRIPT={0}"' -f (Join-Path $Here 'print_label.ps1')),
             'if not exist "%SCRIPT%" set "SCRIPT=%~dp0..\..\print_label.ps1"',
-            ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" {0} -Copies %COPIES%{1}' -f $script:ChipSerial,
+            ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" {0} -Role {1}{2} -Copies %COPIES%{3}' -f $script:ChipSerial, $Role,
+                $(if ($LabelLayout -ne '') { ' -Layout ' + $LabelLayout } else { '' }),
                 $(if ($LabelPrinter -ne '') { ' -Printer "' + $LabelPrinter + '"' } else { '' })),
             'echo.',
             'pause')
@@ -1573,9 +1577,7 @@ try {
 
     # -- 7b. Label: only for a unit that passed, with the serial it carries
     # verified in OTP, so a label can never name a serial the chip lacks.
-    # Primaries are not labelled: the add-on is built into the fr9.
-    if ($Role -eq 'primary') { $R.Label = 'n/a' }
-    elseif ($script:Fails.Count -eq 0 -and $script:ChipSerial -eq $snText) { Invoke-LabelPrint $snText }
+    if ($script:Fails.Count -eq 0 -and $script:ChipSerial -eq $snText) { Invoke-LabelPrint $snText }
 
     if ($script:Fails.Count -eq 0) { $exitCode = 0 }
 }
