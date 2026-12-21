@@ -161,10 +161,13 @@
  * since 3.1.11 it also counts the light-path heartbeat flashes, with what kept
  * the MCU out of STOP2 each time, and how long a fallback pulse stays lit.
  *
- * Off in every production image. On in the 3.1.11 staging image for the fr9
- * primary's 5 s red flash. Consumed by Hal/src/hal_system.c and
+ * The 3.1.11 staging image (2026-12-21) settled it: an idle primary made no
+ * light-path flashes and 6-7 fallback pulses a minute, mostly lit under 4 ms,
+ * so the 5 s red flash was not this firmware's.
+ *
+ * Off in every production image. Consumed by Hal/src/hal_system.c and
  * Platform/src/platform.c. */
-#define ENABLE_STOP2_WAKE_STATS
+// #define ENABLE_STOP2_WAKE_STATS
 
 /* --------------------------------------------------------------------------
  * External flash bring-up and diagnostics

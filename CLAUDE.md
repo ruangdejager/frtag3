@@ -121,7 +121,7 @@ producers never block on UART or flash:
 ## Versioning and build
 
 Version lives in `fr_app/inc/config/version_config.h` (`VERSION_SW_MAJOR/MINOR/PATCH`,
-currently 3.1.11). Bump policy follows the Farmranger coding standard section 12 — that
+currently 3.1.12). Bump policy follows the Farmranger coding standard section 12 — that
 document is external to this repo, so ask rather than infer version policy from the code.
 
 `version_config.c` places a `const FwVersion_t gFwVersion` in the linker's `.fw_info`
