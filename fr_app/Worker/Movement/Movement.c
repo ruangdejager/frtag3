@@ -624,6 +624,21 @@ static void MOVE_vSequenceTick(void)
             }
         }
     }
+    else if (u8SeqStep == 1U && MOVE_bCheckPosition(0U))
+    {
+        /* Still lying in the start position (face down). Stay at step 1 with
+         * the transition timeout held off: when it ran here, a tag left face
+         * down timed out, was accepted into step 1 again on the next tick and
+         * so flashed the LED (and logged two lines) every ~7 s for as long as
+         * it lay there. Now one placement gives one flash, and turning the tag
+         * up continues the sequence however long it lay. The timeout starts
+         * when the tag leaves face down; once it has reset the sequence, a new
+         * face-down placement flashes again. Only the start position needs
+         * this: a tag resting in any later one falls back to step 0, which it
+         * does not satisfy. */
+        u8HoldCounter     = 0U;
+        u8TransitionTicks = 0U;
+    }
     else if (u8SeqStep != 0U)
     {
         /* Mid-sequence: not yet in the next required position. Allow a few
