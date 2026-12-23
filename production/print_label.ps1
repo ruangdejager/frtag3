@@ -4,8 +4,9 @@
 # layout beside this script. -Role picks the layout:
 #   secondary (default)  frtag3_label.lbx - the Farmranger logo, a QR code and
 #                        the serial number in plain text, for the collar tag.
-#   primary              Label_Prim.lbx - the serial number in plain text only,
-#                        for the daughter board that plugs into the fr9.
+#   primary              Label_Prim.lbx Sheet 2 - the serial number in plain
+#                        text only, for the daughter board that plugs into the
+#                        fr9.
 #
 # provision_tag.ps1 calls this for every unit that passes, and writes a
 # print_label.cmd into each unit's folder that calls it again for a reprint.
@@ -15,10 +16,12 @@
 #   .\print_label.ps1 31000001 -NoPrint -PreviewFile .\label.bmp   (no tape used)
 #   .\print_label.ps1 31F00001 -Role primary
 #   .\print_label.ps1 31000001 -Layout primary   (a tag with the primary's label)
+#   .\print_label.ps1 31000001 -Layout primary -Sheet 6   (its Sheet 6)
 #
 # -Layout picks the layout on its own when it should differ from the role's,
-# e.g. the text-only primary label on a secondary. -Role still decides which
-# serials are accepted.
+# e.g. the text-only primary label on a secondary, and -Sheet picks a sheet
+# of a multi-sheet layout other than the layout's own (see "The layouts").
+# -Role still decides which serials are accepted.
 #
 # The serial must belong to the role (class digit F for a primary, any other
 # for a secondary, see fr_app/settings/Identity.c), so a primary's serial can
@@ -43,12 +46,22 @@
 #   is used unless -Printer names another queue, e.g. "Brother PT-P750W USB".
 #
 #   Label_Prim.lbx is the whole multi-sheet Tagskaap layout as saved from
-#   P-touch Editor, with "Sheet 2" (the serial as text, object "Text3") as the
-#   active sheet. b-PAC opens and prints only the active sheet, so the file
-#   must be saved with Sheet 2 selected; the other sheets are ignored. The
-#   script finds Text3 only on that sheet, so a file saved on another sheet
-#   fails with "no object named 'Text3'" instead of printing the wrong label.
-#   Renaming that object in P-touch Editor means changing $Layouts below.
+#   P-touch Editor. The primary label is "Sheet 2" (the serial as text,
+#   object "Text3"); "Sheet 6" (also the serial as text in an object "Text3",
+#   on a different tape format) is the label provision_secondary_primlabel.cmd
+#   puts on secondaries. b-PAC opens and prints only the sheet that was
+#   active when the file was saved, and it has no call to change it, so the
+#   script never trusts the saved one: it copies the layout to %TEMP%, sets
+#   the active sheet in that copy's label.xml (<pt:body currentSheet=...>) to
+#   the sheet it wants, prints the copy and deletes it. The file itself can
+#   be saved on any sheet. Because Sheets 2 and 6 both call their object
+#   Text3, a found object would not prove the right sheet; this does.
+#   Renaming a sheet or that object in P-touch Editor means changing $Layouts
+#   below. Keep "Auto line feed" off on the serial text (Properties > Text
+#   control) and the frame as long as the label: P-touch's sample text
+#   T2108B4F1 is narrower than many real serials, and with auto line feed on
+#   T3100003A came out on 2026-12-22 with its last digit on a second line.
+#   With it off and "shrink" on, a serial that does not fit is shrunk instead.
 #
 # Requirements
 #   Brother b-PAC Client Component (the COM interface P-touch layouts are
@@ -75,6 +88,7 @@ param(
     [ValidateSet('', 'secondary', 'primary')]
     [string] $Layout = '',          # empty = the role's layout, see "The layouts"
     [string] $Template = '',        # empty = the role's layout beside this script
+    [string] $Sheet = '',           # sheet of a multi-sheet layout, e.g. 6 or 'Sheet 6'; empty = the layout's own
     [string] $Prefix = 'T',         # printed in front of the serial, in the text and the QR code
     [string] $PreviewFile = '',     # also export the filled label as a .bmp here
     [switch] $NoPrint,              # export only (needs -PreviewFile)
@@ -91,10 +105,11 @@ $BEXP_BMP     = 4      # ExportType.bexpBmp
 $EXPORT_DPI   = 180    # PT-P750W head resolution
 $QR_SUFFIX    = "`r`n" # see "What goes on the label"
 
-# Per role: the layout file and its variable objects. Qr '' = no QR code.
+# Per layout: the file, the sheet to print ('' = a single-sheet file, used as
+# saved) and its variable objects. Qr '' = no QR code.
 $Layouts = @{
-    'secondary' = @{ File = 'frtag3_label.lbx'; Qr = 'QR'; Text = 'Serial' }
-    'primary'   = @{ File = 'Label_Prim.lbx';   Qr = '';   Text = 'Text3'  }
+    'secondary' = @{ File = 'frtag3_label.lbx'; Sheet = '';        Qr = 'QR'; Text = 'Serial' }
+    'primary'   = @{ File = 'Label_Prim.lbx';   Sheet = 'Sheet 2'; Qr = '';   Text = 'Text3'  }
 }
 if ($Layout -eq '') { $Layout = $Role }
 $OBJ_QR   = $Layouts[$Layout].Qr
@@ -125,6 +140,8 @@ if ($NoPrint -and $PreviewFile -eq '') { Fail '-NoPrint without -PreviewFile doe
 if ($Template -eq '') { $Template = Join-Path (Split-Path -Parent $PSCommandPath) $Layouts[$Layout].File }
 if (-not (Test-Path $Template)) { Fail "layout $Template not found" }
 $Template = (Resolve-Path $Template).Path
+if ($Sheet -eq '') { $Sheet = $Layouts[$Layout].Sheet }
+elseif ($Sheet -match '^\d+$') { $Sheet = 'Sheet ' + $Sheet }
 if ($PreviewFile -ne '') { $PreviewFile = [IO.Path]::GetFullPath($PreviewFile) }
 
 # ---- b-PAC --------------------------------------------------------------------
@@ -167,9 +184,42 @@ function Invoke-Com($o, [string] $name, [object[]] $argv = @()) {
 }
 function Get-BpacError { try { return (Get-Com $doc 'ErrorCode') } catch { return '?' } }
 
+# A copy of the layout with $Sheet as its active sheet (see "The layouts").
+$sheetCopy = $null
+if ($Sheet -ne '') {
+    try {
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        $sheetCopy = Join-Path $env:TEMP ('frtag3_label_{0}.lbx' -f [guid]::NewGuid().ToString('N'))
+        Copy-Item -LiteralPath $Template -Destination $sheetCopy
+        $zip = [IO.Compression.ZipFile]::Open($sheetCopy, [IO.Compression.ZipArchiveMode]::Update)
+        try {
+            $entry = $zip.GetEntry('label.xml')
+            if ($null -eq $entry) { throw 'no label.xml in the layout' }
+            $rd = New-Object IO.StreamReader($entry.Open(), (New-Object Text.UTF8Encoding($false)))
+            $xml = $rd.ReadToEnd(); $rd.Close()
+            if ($xml -notmatch ('<\w+:sheet name="' + [regex]::Escape($Sheet) + '"')) {
+                $have = ([regex]::Matches($xml, '<\w+:sheet name="([^"]*)"') | ForEach-Object { $_.Groups[1].Value }) -join ', '
+                throw "layout has no sheet '$Sheet' (it has: $have)"
+            }
+            $re = [regex]'(<pt:body\b[^>]*\bcurrentSheet=")[^"]*(")'
+            if (-not $re.IsMatch($xml)) { throw 'no currentSheet in label.xml' }
+            $xml = $re.Replace($xml, '${1}' + $Sheet + '${2}', 1)
+            $entry.Delete()
+            $wr = New-Object IO.StreamWriter($zip.CreateEntry('label.xml').Open(), (New-Object Text.UTF8Encoding($false)))
+            $wr.Write($xml); $wr.Close()
+        } finally { $zip.Dispose() }
+    } catch {
+        if ($sheetCopy) { Remove-Item -LiteralPath $sheetCopy -Force -ErrorAction SilentlyContinue }
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($doc)
+        Fail ("could not select {0} of {1}: {2}" -f $Sheet, $Template, $_.Exception.Message)
+    }
+}
+# [string]: a Join-Path result reaches COM wrapped and fails with a type mismatch.
+[string] $openPath = $(if ($sheetCopy) { [string]$sheetCopy } else { $Template })
+
 $ok = $false
 try {
-    if (-not (Invoke-Com $doc 'Open' @($Template))) { Fail "b-PAC could not open $Template (error $(Get-BpacError))" }
+    if (-not (Invoke-Com $doc 'Open' @($openPath))) { Fail "b-PAC could not open $Template (error $(Get-BpacError))" }
 
     $txt = Invoke-Com $doc 'GetObject' @($OBJ_TEXT)
     if ($null -eq $txt) {
@@ -212,12 +262,13 @@ try {
         if (-not (Invoke-Com $doc 'StartPrint' @("frtag3 $labelText", $BPO_DEFAULT))) { Fail "StartPrint failed (error $(Get-BpacError))" }
         if (-not (Invoke-Com $doc 'PrintOut' @($Copies, $BPO_DEFAULT))) { [void](Invoke-Com $doc 'EndPrint'); Fail "PrintOut failed (error $(Get-BpacError))" }
         if (-not (Invoke-Com $doc 'EndPrint')) { Fail "EndPrint failed (error $(Get-BpacError))" }
-        Write-Host ("label: {0} x {1} sent to {2}" -f $Copies, $labelText, $queue) -ForegroundColor Green
+        Write-Host ("label: {0} x {1} sent to {2}{3}" -f $Copies, $labelText, $queue, $(if ($Sheet -ne '') { " ($(Split-Path $Template -Leaf) $Sheet)" } else { '' })) -ForegroundColor Green
     }
     $ok = $true
 }
 finally {
     try { [void](Invoke-Com $doc 'Close') } catch { }
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($doc)
+    if ($sheetCopy) { Remove-Item -LiteralPath $sheetCopy -Force -ErrorAction SilentlyContinue }
 }
 if ($ok) { exit 0 } else { exit 1 }

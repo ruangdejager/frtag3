@@ -76,8 +76,9 @@
 #   match), a primary gets Label_Prim.lbx (the serial in text only). Only a
 #   unit that passed, with its serial verified in OTP, gets one.
 #   -LabelLayout primary|secondary prints the other role's layout instead,
-#   e.g. the text-only primary label on a secondary
-#   (provision_secondary_primlabel.cmd); the reprint command keeps it. A label that does not
+#   and -LabelSheet a sheet of it other than the layout's own (print_label.ps1
+#   -Sheet), e.g. Label_Prim.lbx Sheet 6 on a secondary
+#   (provision_secondary_primlabel.cmd); the reprint command keeps both. A label that does not
 #   print - no b-PAC, printer off, tape out - is a note, not a failure: the
 #   unit itself is good, and its folder holds print_label.cmd to print the
 #   label again. -NoLabel skips printing, -LabelPrinter picks another queue
@@ -187,6 +188,7 @@ param(
     [string] $LabelPrinter = '',    # printer queue; empty = the one saved in the role's layout
     [ValidateSet('', 'secondary', 'primary')]
     [string] $LabelLayout = '',     # label layout; empty = the role's (print_label.ps1 -Layout)
+    [string] $LabelSheet = '',      # sheet of that layout, e.g. 6; empty = the layout's own (print_label.ps1 -Sheet)
     [ValidateRange(1, 20)]
     [int]    $LabelCopies = 1,
 
@@ -1114,6 +1116,7 @@ function Invoke-LabelPrint([string] $sn) {
                  $sn, '-Role', $Role, '-Copies', $LabelCopies.ToString(), '-PreviewFile', (Join-Path $dir 'label.bmp'))
     if ($LabelPrinter -ne '') { $cliArgs += @('-Printer', $LabelPrinter) }
     if ($LabelLayout -ne '')  { $cliArgs += @('-Layout', $LabelLayout) }
+    if ($LabelSheet -ne '')   { $cliArgs += @('-Sheet', $LabelSheet) }
     Log "Printing label for $sn ..."
     $code = 1
     $out  = ''
@@ -1240,7 +1243,7 @@ function Write-UnitFolder {
             ('set "SCRIPT={0}"' -f (Join-Path $Here 'print_label.ps1')),
             'if not exist "%SCRIPT%" set "SCRIPT=%~dp0..\..\print_label.ps1"',
             ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" {0} -Role {1}{2} -Copies %COPIES%{3}' -f $script:ChipSerial, $Role,
-                $(if ($LabelLayout -ne '') { ' -Layout ' + $LabelLayout } else { '' }),
+                ($(if ($LabelLayout -ne '') { ' -Layout ' + $LabelLayout } else { '' }) + $(if ($LabelSheet -ne '') { ' -Sheet "' + $LabelSheet + '"' } else { '' })),
                 $(if ($LabelPrinter -ne '') { ' -Printer "' + $LabelPrinter + '"' } else { '' })),
             'echo.',
             'pause')
